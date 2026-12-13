@@ -2,7 +2,6 @@ package main
 
 import "core:fmt"
 import "core:math"
-import "core:strings"
 import "core:sync"
 import "core:time"
 
@@ -20,6 +19,7 @@ Drag_Target :: enum {
 	Knob_RFGain,
 	Knob_Blend,
 	Spectrum_Pan,
+	Decoder_Text,
 }
 
 UI_State :: struct {
@@ -33,6 +33,7 @@ UI_State :: struct {
 	fullscreen:       bool,
 
 	drag_target:      Drag_Target,
+	decoder_view:     Decoder_Text_View,
 	drag_last_angle:  f64,
 	drag_last_x:      f32,
 	drag_last_y:      f32,
@@ -89,32 +90,13 @@ ui_button :: proc(
 	return ui.clicked && pt_in_rect(ui.click_x, ui.click_y, r)
 }
 
-// Keep tune frequency valid & auto-recenter hardware LO if user scrolls past +/-100 kHz digital window
-set_tune_freq :: proc(cfg: ^Receiver_Config, new_hz: f64) {
-	f := clamp(new_hz, 10_000.0, 1_990_000_000.0)
-	cfg.tune_freq_hz = f
-	if math.abs(cfg.tune_freq_hz - cfg.center_freq_hz) > 95_000.0 {
-		cfg.center_freq_hz = f
-	}
-}
-
-select_amateur_band :: proc(cfg: ^Receiver_Config, band_idx: int) {
-	idx := clamp(band_idx, 0, NUM_AMATEUR_BANDS - 1)
-	b := AMATEUR_CW_BANDS[idx]
-	cfg.band_index     = idx
-	cfg.center_freq_hz = b.center_hz
-	cfg.tune_freq_hz   = b.default_tune_hz
-	cfg.sdr_hdr_enable = b.recommend_hdr
-	cfg.span_mode      = .Full_CW_Band
-}
-
 // Search Left or Right for next CW station (including deep-integrated sub-noise-floor signals!)
 seek_cw_station :: proc(cfg: ^Receiver_Config, snap: ^DSP_Snapshot, dir: int) -> bool {
 	if snap.station_count == 0 {
 		return false
 	}
 	cur := cfg.tune_freq_hz
-	margin :: 110.0
+	margin :: 55.0
 
 	if dir > 0 {
 		// Seek right: lowest frequency > cur + margin; wrap to first station if at top
@@ -151,6 +133,7 @@ ui_handle_events :: proc(
 	ui.wheel_y = 0.0
 	keep_running = true
 
+	view := &ui.decoder_view
 	ev: sdl3.Event
 	for sdl3.PollEvent(&ev) {
 		sdl3.ConvertEventToRenderCoordinates(g.renderer, &ev)
@@ -159,6 +142,10 @@ ui_handle_events :: proc(
 		case .QUIT, .WINDOW_CLOSE_REQUESTED:
 			keep_running = false
 
+		case .WINDOW_FOCUS_LOST:
+			ui.mouse_down = false
+			ui.drag_target = .None
+
 		case .KEY_DOWN:
 			k := ev.key.key
 			mods := ev.key.mod
@@ -166,8 +153,22 @@ ui_handle_events :: proc(
 			has_ctrl  := (.LCTRL  in mods) || (.RCTRL  in mods)
 
 			switch k {
+			case sdl3.K_A:
+				if has_ctrl && view.count > 0 {
+					if ui.drag_target == .Decoder_Text { ui.drag_target = .None }
+					view.anchor, view.caret = 0, view.count
+					view.notice_until = 0
+				}
+			case sdl3.K_C, sdl3.K_INSERT:
+				if has_ctrl && view.anchor != view.caret {
+					if ui.drag_target == .Decoder_Text { ui.drag_target = .None }
+					decoder_copy(view)
+				}
 			case sdl3.K_ESCAPE:
-				if ui.map_expanded {
+				if decoder_view_held(view) || ui.drag_target == .Decoder_Text {
+					ui.drag_target = .None
+					decoder_view_resume(view)
+				} else if ui.map_expanded {
 					ui.map_expanded = false
 					ui.contact_scroll = 0
 				}
@@ -197,7 +198,7 @@ ui_handle_events :: proc(
 				}
 			case sdl3.K_Z:
 				// Zero-beat snap using multi-core coherent lock-in offset!
-				if snap.carrier_locked {
+				if snap.carrier_locked && snap.tune_freq_hz == cfg.tune_freq_hz {
 					set_tune_freq(cfg, cfg.tune_freq_hz + snap.zero_beat_err_hz)
 					cfg_dirty = true
 				}
@@ -214,12 +215,12 @@ ui_handle_events :: proc(
 				cfg.volume = clamp(cfg.volume - 0.1, 0.0, 2.0)
 				cfg_dirty = true
 			case sdl3.K_SPACE:
-				shared.manual_dit_down = true
+				sync.atomic_store_explicit(&shared.manual_dit_down, true, .Relaxed)
 			}
 
 		case .KEY_UP:
 			if ev.key.key == sdl3.K_SPACE {
-				shared.manual_dit_down = false
+				sync.atomic_store_explicit(&shared.manual_dit_down, false, .Relaxed)
 			}
 
 		case .MOUSE_MOTION:
@@ -230,6 +231,8 @@ ui_handle_events :: proc(
 				dy := f64(ui.drag_last_y - ui.mouse_y)
 				switch ui.drag_target {
 				case .None:
+				case .Decoder_Text:
+					view.caret = decoder_view_hit(view, ui.mouse_x, ui.mouse_y)
 				case .VFO_Dial:
 					ang := math.atan2(f64(ui.mouse_y - ui.vfo_cy), f64(ui.mouse_x - ui.vfo_cx))
 					da := ang - ui.drag_last_angle
@@ -278,8 +281,17 @@ ui_handle_events :: proc(
 				ui.drag_last_x = ev.button.x
 				ui.drag_last_y = ev.button.y
 
-				// Check interactive drag targets (only when normal receiver deck is visible!)
-				if !ui.map_expanded {
+				if decoder_view_contains(view, ui.click_x, ui.click_y) {
+					ui.clicked = false
+					view.notice_until = 0
+					if ev.button.clicks == 2 {
+						decoder_select_word(view, decoder_view_hit(view, ui.click_x, ui.click_y, true))
+					} else {
+						view.anchor = decoder_view_hit(view, ui.click_x, ui.click_y)
+						view.caret = view.anchor
+						ui.drag_target = .Decoder_Text
+					}
+				} else if !ui.map_expanded {
 					if pt_in_circle(ui.click_x, ui.click_y, ui.vfo_cx, ui.vfo_cy, ui.vfo_r + 12) {
 						ui.drag_target = .VFO_Dial
 						ui.drag_last_angle = math.atan2(f64(ui.click_y - ui.vfo_cy), f64(ui.click_x - ui.vfo_cx))
@@ -292,9 +304,9 @@ ui_handle_events :: proc(
 					} else if pt_in_circle(ui.click_x, ui.click_y, ui.knob_blend_pos[0], ui.knob_blend_pos[1], ui.knob_blend_pos[2] + 12) {
 						ui.drag_target = .Knob_Blend
 					} else if pt_in_rect(ui.click_x, ui.click_y, ui.dit_paddle_rect) {
-						shared.manual_dit_down = true
+						sync.atomic_store_explicit(&shared.manual_dit_down, true, .Relaxed)
 					} else if pt_in_rect(ui.click_x, ui.click_y, ui.dah_paddle_rect) {
-						shared.manual_dah_down = true
+						sync.atomic_store_explicit(&shared.manual_dah_down, true, .Relaxed)
 					} else if pt_in_rect(ui.click_x, ui.click_y, ui.spec_rect) || pt_in_rect(ui.click_x, ui.click_y, ui.wf_rect) {
 						ui.drag_target = .Spectrum_Pan
 						v0, v1 := snap.view_start_hz, snap.view_end_hz
@@ -325,16 +337,24 @@ ui_handle_events :: proc(
 
 		case .MOUSE_BUTTON_UP:
 			if ev.button.button == sdl3.BUTTON_LEFT {
+				if ui.drag_target == .Decoder_Text {
+					view.caret = decoder_view_hit(view, ev.button.x, ev.button.y)
+				}
 				ui.mouse_down = false
 				ui.drag_target = .None
-				shared.manual_dit_down = false
-				shared.manual_dah_down = false
+				sync.atomic_store_explicit(&shared.manual_dit_down, false, .Relaxed)
+				sync.atomic_store_explicit(&shared.manual_dah_down, false, .Relaxed)
 			}
 
 		case .MOUSE_WHEEL:
 			wy := f64(ev.wheel.y)
 			if math.abs(wy) > 0.01 {
-				if pt_in_rect(ui.mouse_x, ui.mouse_y, ui.contact_log_rect) {
+				if decoder_view_contains(view, ui.mouse_x, ui.mouse_y) {
+					view.scroll = clamp(view.scroll + int(math.round(wy)), 0, max(0,view.rows-view.visible))
+					if ui.drag_target == .Decoder_Text {
+						view.caret = decoder_view_hit(view, ui.mouse_x, ui.mouse_y)
+					}
+				} else if pt_in_rect(ui.mouse_x, ui.mouse_y, ui.contact_log_rect) {
 					// Scroll the Contacts Log (up = newer, down = older)
 					step_s := -int(math.round(wy)) * (2 if ui.map_expanded else 1)
 					ui.contact_scroll = clamp(ui.contact_scroll + step_s, 0, max(snap.contact_count - 1, 0))
@@ -436,6 +456,7 @@ ui_render_frame :: proc(
 	if_lbl := if_bw_names[clamp(cfg.sdr_if_bw_idx, 0, 4)]
 	if ui_button(g, ui, sx0 + 412, 18, 114, 38, if_lbl, is_live && cfg.sdr_if_bw_idx <= 2, .XS, COL_PHOSPHOR) {
 		cfg.sdr_if_bw_idx = (cfg.sdr_if_bw_idx + 1) % 5
+		set_tune_freq(cfg, cfg.tune_freq_hz)
 		cfg_dirty = true
 	}
 	if ui_button(g, ui, sx0 + 534, 18, 76, 38, "HDR", cfg.sdr_hdr_enable, .XS, COL_AMBER_GREEN) {
@@ -493,7 +514,7 @@ ui_render_frame :: proc(
 	if ui.map_expanded {
 		overlay_r := sdl3.FRect{16, 120, 3808, 2024}
 		render_expanded_world_map_overlay(
-			g, snap, cfg, overlay_r, anim_t,
+			g, snap, cfg, overlay_r, anim_t, ui,
 			ui.contact_scroll,
 			ui.contact_rects[:], ui.contact_row_indices[:],
 			&ui.clear_map_rect, &ui.expand_map_rect, &ui.online_reg_rect,
@@ -635,7 +656,7 @@ ui_render_frame :: proc(
 		cfg_dirty = true
 	}
 	if ui_button(g, ui, 3080, tb_y, 214, tb_h, "ZERO-BEAT", snap.carrier_locked, .MD, COL_GOLD_SIGNAL) {
-		if snap.carrier_locked {
+		if snap.carrier_locked && snap.tune_freq_hz == cfg.tune_freq_hz {
 			set_tune_freq(cfg, cfg.tune_freq_hz + snap.zero_beat_err_hz)
 			cfg_dirty = true
 		}
@@ -746,15 +767,15 @@ ui_render_frame :: proc(
 		cfg.anf_enable = !cfg.anf_enable
 		cfg_dirty = true
 	}
-	if ui_button(g, ui, 384, aux_y, 172, 44, "MAN NOTCH", cfg.manual_notch, .XS) {
+	if ui_button(g, ui, 384, aux_y, 172, 44, fmt.tprintf("NTCH %+.0f Hz", cfg.manual_notch_hz), cfg.manual_notch, .XS) {
 		cfg.manual_notch = !cfg.manual_notch
 		cfg_dirty = true
 	}
-	if ui_button(g, ui, 566, aux_y, 162, 44, "IMPULSE NB", cfg.nb_enable, .XS) {
+	if ui_button(g, ui, 566, aux_y, 162, 44, fmt.tprintf("NB x%.1f", cfg.nb_threshold), cfg.nb_enable, .XS) {
 		cfg.nb_enable = !cfg.nb_enable
 		cfg_dirty = true
 	}
-	if ui_button(g, ui, 738, aux_y, 174, 44, "WIENER NR", cfg.nr_enable, .XS, COL_PHOSPHOR) {
+	if ui_button(g, ui, 738, aux_y, 174, 44, fmt.tprintf("MMSE NR %.0f%%", cfg.nr_strength*100), cfg.nr_enable, .XS, COL_PHOSPHOR) {
 		cfg.nr_enable = !cfg.nr_enable
 		cfg_dirty = true
 	}
@@ -788,22 +809,23 @@ ui_render_frame :: proc(
 		cfg.apf_q = clamp(cfg.apf_q + 2.0, 4.0, 24.0)
 		cfg_dirty = true
 	}
-	if ui_button(g, ui, 384, sub_y, 82, 34, "NTCH -", false, .XS) {
-		cfg.manual_notch_hz = clamp(cfg.manual_notch_hz - 25.0, -500.0, 500.0)
-		cfg_dirty = true
+	// The narrower step lets the operator place a single-sided notch
+	// between two stations without moving the tuned frequency.
+	for step, i in ([4]f64{-25, -5, 5, 25}) {
+		if ui_button(g, ui, 226+f32(i)*84, sub_y, 78, 34, fmt.tprintf("%+.0f Hz", step), false, .XS) {
+			cfg.manual_notch_hz = clamp(cfg.manual_notch_hz+step, -500, 500)
+			cfg_dirty = true
+		}
 	}
-	if ui_button(g, ui, 474, sub_y, 82, 34, "NTCH +", false, .XS) {
-		cfg.manual_notch_hz = clamp(cfg.manual_notch_hz + 25.0, -500.0, 500.0)
-		cfg_dirty = true
-	}
-	if ui_button(g, ui, 738, sub_y, 82, 34, "NR -", false, .XS) {
-		cfg.nr_strength = clamp(cfg.nr_strength - 0.1, 0.1, 1.0)
-		cfg_dirty = true
-	}
-	if ui_button(g, ui, 828, sub_y, 84, 34, fmt.tprintf("NR %d%%", int(cfg.nr_strength * 100.0)), false, .XS) {
-		cfg.nr_strength = clamp(cfg.nr_strength + 0.1, 0.1, 1.0)
-		if cfg.nr_strength >= 0.99 { cfg.nr_strength = 0.5 }
-		cfg_dirty = true
+	for sign, i in ([2]f64{-1, 1}) {
+		if ui_button(g, ui, 566+f32(i)*85, sub_y, 77, 34, "NB -" if i == 0 else "NB +", false, .XS) {
+			cfg.nb_threshold = clamp(cfg.nb_threshold + 0.5*sign, 2, 12)
+			cfg_dirty = true
+		}
+		if ui_button(g, ui, 738+f32(i)*90, sub_y, 84, 34, "NR -" if i == 0 else "NR +", false, .XS) {
+			cfg.nr_strength = clamp(cfg.nr_strength + 0.05*sign, 0, 1)
+			cfg_dirty = true
+		}
 	}
 
 	// Live Filter Frequency Response Mini-CRT (y = 1456..1652)
@@ -838,10 +860,12 @@ ui_render_frame :: proc(
 		cfg_dirty = true
 	}
 
-	draw_text(g, .SM, 558, 1804,
-		fmt.tprintf("RAW SNR: %+.1f dB   |   ENHANCED: %+.1f dB   |   GAIN: +%.1f dB",
-			snap.raw_snr_db, snap.enhanced_snr_db, snap.snr_gain_db),
-		COL_AMBER_GREEN, true)
+	snr_text := "SEARCHING FOR CW CARRIER"
+	if snap.carrier_locked {
+		snr_text = fmt.tprintf("EST SNR %+.1f dB  |  BW GAIN %+.1f dB  |  EST OUT %+.1f dB",
+			snap.raw_snr_db, snap.snr_gain_db, snap.enhanced_snr_db)
+	}
+	draw_text(g, .SM, 558, 1804, snr_text, COL_AMBER_GREEN, true)
 
 	// 151-Channel Parallel Lock-In Bank Visualizer CRT (y = 1852..2126)
 	render_lockin_bank_crt(g, snap, sdl3.FRect{38, 1852, 1334, 272})
@@ -859,26 +883,30 @@ ui_render_frame :: proc(
 		cfg_dirty = true
 	}
 	if ui_button(g, ui, 1594, 1246, 156, 38, "AUTO WPM", cfg.decoder_auto_wpm, .XS, COL_AMBER_GREEN) {
+		if cfg.decoder_auto_wpm { cfg.decoder_fixed_wpm = clamp(math.round(snap.decoded_wpm), 5, 60) }
 		cfg.decoder_auto_wpm = !cfg.decoder_auto_wpm
 		cfg_dirty = true
 	}
 	if ui_button(g, ui, 1760, 1246, 54, 38, "-", false, .SM) {
+		if cfg.decoder_auto_wpm { cfg.decoder_fixed_wpm = clamp(math.round(snap.decoded_wpm), 5, 60) }
 		cfg.decoder_auto_wpm = false
 		cfg.decoder_fixed_wpm = clamp(cfg.decoder_fixed_wpm - 2.0, 5.0, 60.0)
 		cfg_dirty = true
 	}
 	if ui_button(g, ui, 1820, 1246, 54, 38, "+", false, .SM) {
+		if cfg.decoder_auto_wpm { cfg.decoder_fixed_wpm = clamp(math.round(snap.decoded_wpm), 5, 60) }
 		cfg.decoder_auto_wpm = false
 		cfg.decoder_fixed_wpm = clamp(cfg.decoder_fixed_wpm + 2.0, 5.0, 60.0)
 		cfg_dirty = true
 	}
 	if ui_button(g, ui, 2394, 1246, 120, 38, "CLR TEXT", false, .XS) {
+		ui.decoder_view = {}
 		cfg.clear_decoder = true
 		cfg_dirty = true
 	}
 
 	draw_text(g, .XS, 1890, 1255,
-		fmt.tprintf("%.1f WPM | CONF %.0f%% | CALL: %s | GRID: %s",
+		fmt.tprintf("%.1f WPM | TIMING %.0f%% | %s %s",
 			snap.decoded_wpm, snap.decoder_conf * 100.0,
 			string(snap.last_callsign[:snap.last_call_len]) if snap.last_call_len > 0 else "---",
 			string(snap.last_grid[:snap.last_grid_len]) if snap.last_grid_len > 0 else "----"),
@@ -888,63 +916,14 @@ ui_render_frame :: proc(
 	dec_r := sdl3.FRect{1432, 1296, 1082, 400}
 	draw_crt_screen(g, dec_r.x, dec_r.y, dec_r.w, dec_r.h)
 
-	// Word-wrap the newest decoded text cleanly onto 10 phosphor lines
-	full_txt := string(snap.decoded_text[:snap.decoded_len])
-	max_cols :: 56
-	max_rows :: 11
-	lines: [max_rows]string
-	n_lines := 0
-	// Take tail ~640 chars for smooth auto-scrolling
-	tail_start := max(len(full_txt) - max_cols * max_rows, 0)
-	tail := full_txt[tail_start:]
-
-	pos := 0
-	for pos < len(tail) && n_lines < max_rows {
-		end := min(pos + max_cols, len(tail))
-		// Try breaking cleanly on space
-		if end < len(tail) {
-			brk := end
-			for brk > pos + max_cols / 2 && tail[brk] != ' ' {
-				brk -= 1
-			}
-			if tail[brk] == ' ' {
-				end = brk + 1
-			}
-		}
-		lines[n_lines] = tail[pos:end]
-		n_lines += 1
-		pos = end
-	}
-
-	for li in 0 ..< n_lines {
-		ly := dec_r.y + 14.0 + f32(li) * 32.0
-		// Highlight tokens that are valid Maidenhead Grid Locators in bright Gold-Amber!
-		lx := dec_r.x + 18.0
-		line := lines[li]
-		tok_start := 0
-		for ci := 0; ci <= len(line); ci += 1 {
-			if ci == len(line) || line[ci] == ' ' {
-				word := line[tok_start:ci]
-				if len(word) > 0 {
-					is_grid := is_valid_maidenhead(word)
-					col := COL_GOLD_SIGNAL if is_grid else COL_PHOSPHOR_HI
-					draw_text(g, .MD, lx, ly, word, col, is_grid)
-					lx += measure_text(g, .MD, word)
-				}
-				if ci < len(line) && line[ci] == ' ' {
-					lx += measure_text(g, .MD, " ")
-				}
-				tok_start = ci + 1
-			}
-		}
-	}
-
 	// Live blinking phosphor cursor + current dot/dash stream at bottom of Teleprinter CRT
 	sym_now := string(snap.current_symbols[:snap.current_sym_len])
 	draw_fill_rect(g, dec_r.x + 8, dec_r.y + dec_r.h - 38, dec_r.w - 16, 32, RGBA{8, 26, 12, 230})
 	draw_text(g, .SM, dec_r.x + 18, dec_r.y + dec_r.h - 34,
 		fmt.tprintf("LIVE MORSE STREAM:  %s", sym_now if len(sym_now) > 0 else "(listening...)"),
 		COL_AMBER_GREEN, true)
+
+	render_decoder_text(g, ui, snap, {dec_r.x+18, dec_r.y+10, dec_r.w-36, 352}, dec_r.y+dec_r.h-38)
 
 	// 5B: Clickable Detected CW Stations & Sub-Noise Integrated Signals List (y = 1728..2144)
 	draw_wwii_panel(g, 1410, 1728, 1126, 416,
@@ -967,7 +946,7 @@ ui_render_frame :: proc(
 		ry_s := list_r.y + 10.0 + f32(r_i) * (row_h + 2.0)
 		sr := sdl3.FRect{rx_s, ry_s, col_w - 4.0, row_h}
 
-		is_tuned := math.abs(st.freq_hz - cfg.tune_freq_hz) < 95.0
+		is_tuned := math.abs(st.freq_hz - cfg.tune_freq_hz) < 36.0
 		hov := pt_in_rect(ui.mouse_x, ui.mouse_y, sr)
 		if is_tuned {
 			draw_fill_rect(g, sr.x, sr.y, sr.w, sr.h, RGBA{24, 78, 36, 230})
@@ -1047,11 +1026,8 @@ ui_render_frame :: proc(
 					shared.snap.selected_contact = c_idx
 					sync.mutex_unlock(&shared.snap_mutex)
 					snap.selected_contact = c_idx
-					// Also tune right to that station's frequency if it's on the current band!
-					if math.abs(snap.contacts[c_idx].freq_hz - cfg.center_freq_hz) < 110_000.0 {
-						set_tune_freq(cfg, snap.contacts[c_idx].freq_hz)
-						cfg_dirty = true
-					}
+					tune_to_station(cfg, snap.contacts[c_idx].freq_hz)
+					cfg_dirty = true
 					break
 				}
 			}

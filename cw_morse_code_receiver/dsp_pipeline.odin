@@ -1,9 +1,9 @@
 package main
 
-import "base:runtime"
 import "core:fmt"
 import "core:math"
 import "core:sync"
+import "core:strings"
 import "core:thread"
 import "core:time"
 
@@ -17,7 +17,7 @@ import "vendor:miniaudio"
 //     -> Stage 1 Polyphase FIR Decimator (/5 -> 1,200,000 Hz)
 //     -> Stage 2 Polyphase FIR Decimator (/5 ->   240,000 Hz)
 //   (or [HF CW Simulator at 240,000 Hz])
-//     -> DC Offset Blocker & Adaptive IQ Imbalance Corrector
+//     -> DC offset blocker (hardware IQ correction)
 //     -> Branch A: 32768-pt complex128 FFT (df = 7.324 Hz)
 //                  -> Full-Band Deep Integration Radiometer (0.5s..60s)
 //                  -> Sub-noise station detector & Waterfall row generator
@@ -25,15 +25,17 @@ import "vendor:miniaudio"
 //                  -> Impulse Noise Blanker (NB)
 //                  -> Stage 3 Polyphase FIR Decimator (/5 -> 48,000 Hz)
 //                  -> Stage 4 Polyphase FIR Decimator (/4 -> 12,000 Hz)
-//                  -> Narrowband CW Channel Filter Bank (7 topologies)
+//                  -> Narrowband CW channel filter and optional complex notch
 //                  -> STFT Ephraim-Malah MMSE-LSA Spectral NR
 //                  -> Intel Core Ultra 9 Multi-Core Lock-In & By-Ear Enhancer
 //                  -> High-Q Audio Peak Filter (APF)
-//                  -> Manual Notch & LMS Auto-Notch Filter (ANF)
+//                  -> LMS Auto-Notch Filter (ANF)
 //                  -> Soft-Knee Hang CW AGC
 //                  -> 4x Polyphase Interpolator (12,000 Hz -> 48,000 Hz)
 //                  -> Miniaudio 48 kHz Stereo Playback Ring Buffer
-//     -> Branch C: Adaptive Automatic CW Decoder (5-60 WPM)
+//     -> Branch C: Pre-NR channel IQ, steady spur rejection,
+//                  carrier tracking and soft Morse decisions at 1.2 kHz
+//                  -> Adaptive CW decoder (5-60 WPM)
 //                  -> Double-Paddle Key Animation Events
 //                  -> Maidenhead Locator & Lisbon Great-Circle Map Contacts
 // ============================================================================
@@ -131,8 +133,8 @@ audio_engine_push :: proc(eng: ^Audio_Engine, sample_f64: f64, volume: f64, mute
 	w := sync.atomic_load_explicit(&eng.write_idx, .Relaxed)
 	r := sync.atomic_load_explicit(&eng.read_idx, .Acquire)
 
-	// Keep latency crisp (~80 ms max) by skipping oldest if soundcard lags behind
-	if (w - r) > 4800 {
+	// Bound queued audio to 100 ms. Only the consumer moves the read index.
+	if (w - r) >= 4800 {
 		return
 	}
 
@@ -184,7 +186,8 @@ DSP_Engine :: struct {
 	lockin_pool:     ^Ultra9_Lockin_Pool,
 	enhancer:        Coherent_CW_Enhancer,
 	apf_biquad:      Biquad_Real,
-	notch_biquad:    Biquad_Real,
+	manual_notch:    Complex_Notch,
+	spur_notch:      Complex_Notch,
 	anf:             LMS_Auto_Notch,
 	agc:             CW_AGC,
 	interp4:         Real_Interpolator_4x,
@@ -199,6 +202,8 @@ DSP_Engine :: struct {
 	fft_power:       []f64,
 	fft_write_pos:   int,
 	fft_hop_accum:   int,
+	fft_filled:      int,
+	noise_psd:       f64,
 	radiometer:      Band_Radiometer,
 
 	// Simulator
@@ -243,11 +248,7 @@ dsp_engine_create :: proc(shared: ^App_Shared, enable_audio: bool = true, enable
 	}
 
 	// Front-end 6 MSPS -> 1.2 MSPS -> 240 kSPS polyphase Kaiser-sinc decimators
-	// Designed for > 99 dB anti-aliasing stopband rejection and < 0.05 dB passband flatness:
-	//   decim1 (6.0M -> 1.2M /5): 45 taps, fc=0.092, beta=9.5 -> -106 dB at 1080+ kHz alias edge
-	//   decim2 (1.2M -> 240k /5): 115 taps, fc=0.096, beta=9.5 -> -99.5 dB at 155+ kHz alias edge
-	e.decim1 = complex_decimator_init(STAGE1_DECIM, 45, 0.092, 9.5)
-	e.decim2 = complex_decimator_init(STAGE2_DECIM, 115, 0.096, 9.5)
+	e.decim1, e.decim2 = front_end_decimators()
 	e.dc_iq  = dc_iq_init(4.0e-5)
 
 	// Channel 240 kSPS -> 48 kSPS -> 12 kSPS polyphase decimators (> 97 dB alias rejection)
@@ -312,6 +313,8 @@ dsp_engine_destroy :: proc(e: ^DSP_Engine) {
 	complex_decimator_destroy(&e.decim3)
 	complex_decimator_destroy(&e.decim4)
 	spectral_nr_destroy(&e.spectral_nr)
+	fft_plan_destroy(&e.enhancer.tracker.fft)
+	complex_decimator_destroy(&e.enhancer.tracker.decim)
 	lockin_pool_destroy(e.lockin_pool)
 	fft_plan_destroy(&e.band_fft)
 	radiometer_destroy(&e.radiometer)
@@ -325,14 +328,85 @@ dsp_engine_destroy :: proc(e: ^DSP_Engine) {
 	free(e)
 }
 
+// Forget every delay line that contains samples of a previous channel.
+// A digital retune leaves the wide spectrum alone. On a stream boundary
+// no FFT or decimated sample may straddle the missing input.
+dsp_reset_path :: proc(e: ^DSP_Engine, full: bool) {
+	if full {
+		complex_decimator_reset(&e.decim1)
+		complex_decimator_reset(&e.decim2)
+		e.dc_iq = dc_iq_init()
+		e.fft_write_pos, e.fft_hop_accum, e.fft_filled = 0, 0, 0
+		e.station_count = 0
+		radiometer_reset(&e.radiometer)
+	}
+	e.noise_psd, e.s_meter_power = 0, 0
+	e.nb = nb_init()
+	complex_decimator_reset(&e.decim3)
+	complex_decimator_reset(&e.decim4)
+	e.cw_filter.fir_delay = {}
+	e.cw_filter.fir_pos = 0
+	for &section in e.cw_filter.iir_sections { section.z1, section.z2 = 0, 0 }
+	spectral_nr_reset(&e.spectral_nr)
+	lockin_pool_reset(e.lockin_pool)
+	coherent_enhancer_reset(&e.enhancer)
+	e.apf_biquad.z1, e.apf_biquad.z2 = 0, 0
+	e.manual_notch.estimate = 0
+	e.spur_notch = {}
+	e.anf = anf_init()
+	e.agc = cw_agc_init()
+	e.interp4.delay = {}
+	e.scope_prob, e.scope_audio = {}, {}
+	d := &e.decoder
+	if d.text_len > 0 && d.text_buf[d.text_len-1] != ' ' { morse_append_text(d, " ") }
+	morse_decoder_reset_timing(d)
+}
+
+dsp_apply_tuning :: proc(e: ^DSP_Engine, cfg: ^Receiver_Config) {
+	old := &e.last_cfg
+	full := cfg.source != old.source || cfg.band_index != old.band_index ||
+	        cfg.center_freq_hz != old.center_freq_hz || cfg.sdr_if_bw_idx != old.sdr_if_bw_idx ||
+	        cfg.sdr_antenna != old.sdr_antenna
+	delta := (cfg.tune_freq_hz-old.tune_freq_hz) * (1 if cfg.sideband == .CW_U else -1)
+	channel_changed := cfg.sideband != old.sideband || cfg.filter_type != old.filter_type ||
+	                   cfg.filter_bw_hz != old.filter_bw_hz || cfg.pbt_shift_hz != old.pbt_shift_hz ||
+	                   cfg.manual_notch != old.manual_notch || (cfg.manual_notch && cfg.manual_notch_hz != old.manual_notch_hz)
+	if full || channel_changed || math.abs(delta) > min(45, cfg.filter_bw_hz/2) {
+		dsp_reset_path(e, full)
+	} else if delta != 0 {
+		// Rotate the buffered IQ into the new reference frame on fine
+		// tuning. A one-Hz click must not interrupt a half-copied call.
+		t := &e.enhancer.tracker
+		angle := 2*math.PI*delta/TRACK_RATE
+		step := complex(math.cos(angle), math.sin(angle))
+		rotation := step
+		for i in 1 ..= t.filled {
+			t.ring[(t.pos+TRACK_HISTORY-i)%TRACK_HISTORY] *= rotation
+			rotation *= step
+		}
+		if t.locked { t.hz -= delta }
+		lockin_pool_reset(e.lockin_pool)
+	}
+	if cfg.int_window != old.int_window { radiometer_reset(&e.radiometer) }
+	// Discard delayed key decisions from before a clear or re-enable.
+	if cfg.clear_decoder || (cfg.decoder_enable && !old.decoder_enable) {
+		coherent_enhancer_reset(&e.enhancer)
+	}
+	if cfg.decoder_auto_wpm != old.decoder_auto_wpm { morse_decoder_reset_timing(&e.decoder) }
+	if cfg.anf_enable != old.anf_enable { e.anf = anf_init() }
+}
+
 dsp_reconfigure_filters :: proc(e: ^DSP_Engine, cfg: ^Receiver_Config) {
 	wpm := e.decoder.wpm if cfg.decoder_auto_wpm else cfg.decoder_fixed_wpm
-	cw_filter_configure(&e.cw_filter, cfg.filter_type, cfg.filter_bw_hz, cfg.pbt_shift_hz, wpm)
-
-	// Recompute APF & Manual Notch biquads at CW_PROC_RATE_HZ
+	if e.filter_dirty || e.cw_filter.filter_type != cfg.filter_type ||
+	   e.cw_filter.bw_hz != cfg.filter_bw_hz || e.cw_filter.pbt_shift_hz != cfg.pbt_shift_hz ||
+	   (cfg.filter_type == .Matched_CW && e.cw_filter.matched_wpm != wpm) {
+		cw_filter_configure(&e.cw_filter, cfg.filter_type, cfg.filter_bw_hz, cfg.pbt_shift_hz, wpm)
+	}
+	// Recompute the APF and baseband notch at CW_PROC_RATE_HZ
 	e.apf_biquad.c = design_peaking_apf(cfg.cw_pitch_hz, CW_PROC_RATE_HZ, cfg.apf_q, 11.0)
 	notch_f := clamp(cfg.cw_pitch_hz + cfg.manual_notch_hz, 80.0, CW_PROC_RATE_HZ * 0.45)
-	e.notch_biquad.c = design_notch_biquad(notch_f, CW_PROC_RATE_HZ, 18.0)
+	notch_set(&e.manual_notch, cfg.manual_notch_hz, notch_f/36)
 
 	// Recompute live magnitude frequency response curve for the GUI Filter Mini-CRT
 	cw_filter_compute_response_curve(
@@ -340,11 +414,52 @@ dsp_reconfigure_filters :: proc(e: ^DSP_Engine, cfg: ^Receiver_Config) {
 		cfg.apf_enable,
 		e.apf_biquad.c,
 		cfg.manual_notch,
-		e.notch_biquad.c,
+		e.manual_notch,
 		cfg.cw_pitch_hz,
 		e.filter_resp_db[:],
 	)
 	e.filter_dirty = false
+}
+
+// Use the measured frequency of the strongest steady tone within the
+// detector span. Leave the natural monitor alone. Narrow complex rejection
+// keeps neighboring keyed signals available to the lock-in and decoder.
+dsp_update_spur_notch :: proc(e: ^DSP_Engine, cfg: ^Receiver_Config, bin: int) {
+	r := &e.radiometer
+	best := -1
+	if cfg.spur_reject {
+		for k in bin-22 ..= bin+22 {
+			if k < 1 || k >= r.n_bins-1 || !r.is_steady_spur[k] { continue }
+			if best < 0 || r.p_int[k] > r.p_int[best] { best = k }
+		}
+	}
+	if best < 0 {
+		e.spur_notch = {}
+		return
+	}
+	delta := peak_bin_offset(r.p_int, best)
+	hz := (f64(best-BAND_FFT_SIZE/2)+delta)*BAND_BIN_HZ - (cfg.tune_freq_hz-cfg.center_freq_hz)
+	if cfg.sideband == .CW_L { hz = -hz }
+	first := e.spur_notch.alpha == 0
+	notch_set(&e.spur_notch, hz, 5)
+	if !first { return }
+	// Prime the pole with a coherent average at the phase of the last
+	// sample. A cold start converts a strong steady tone into a false dit.
+	osc: complex128 = 1
+	for i in 1 ..= LOCKIN_WIN_LEN {
+		idx := (e.enhancer.lockin_pos+LOCKIN_WIN_LEN-i) % LOCKIN_WIN_LEN
+		e.spur_notch.estimate += e.enhancer.lockin_buf[idx]*osc
+		osc *= e.spur_notch.step
+	}
+	e.spur_notch.estimate /= LOCKIN_WIN_LEN
+	// The pre-notch history can contain several seconds of this carrier.
+	// Only discard pending marks when we were following the rejected tone.
+	if e.enhancer.carrier_locked &&
+	   math.abs(e.enhancer.carrier_off_hz-hz) < 5 {
+		coherent_enhancer_reset(&e.enhancer)
+		lockin_pool_reset(e.lockin_pool)
+		morse_decoder_reset_timing(&e.decoder)
+	}
 }
 
 // Process one block of 240 kSPS complex128 samples through full Spectrum + Channel + Decoder + Audio
@@ -359,7 +474,8 @@ dsp_process_240k_block :: proc(e: ^DSP_Engine, samples_240k: []complex128, cfg: 
 	nco_set_freq(&e.tune_nco, -off_hz, BAND_IQ_RATE_HZ)
 	nco_set_freq(&e.test_key_nco, cfg.cw_pitch_hz, CW_PROC_RATE_HZ)
 
-	manual_key := e.shared.manual_dit_down || e.shared.manual_dah_down
+	manual_key := sync.atomic_load_explicit(&e.shared.manual_dit_down, .Relaxed) ||
+	              sync.atomic_load_explicit(&e.shared.manual_dah_down, .Relaxed)
 	a_test_env := 1.0 - math.exp(-1.0 / (CW_PROC_RATE_HZ * 0.004))
 
 	fft_updated := false
@@ -372,7 +488,8 @@ dsp_process_240k_block :: proc(e: ^DSP_Engine, samples_240k: []complex128, cfg: 
 		e.fft_ring[e.fft_write_pos] = s
 		e.fft_write_pos = (e.fft_write_pos + 1) & (BAND_FFT_SIZE - 1)
 		e.fft_hop_accum += 1
-		if e.fft_hop_accum >= BAND_FFT_HOP {
+		e.fft_filled = min(e.fft_filled+1, BAND_FFT_SIZE)
+		if e.fft_filled == BAND_FFT_SIZE && e.fft_hop_accum >= BAND_FFT_HOP {
 			e.fft_hop_accum = 0
 			// Copy ordered window from circular buffer
 			p := e.fft_write_pos
@@ -385,7 +502,12 @@ dsp_process_240k_block :: proc(e: ^DSP_Engine, samples_240k: []complex128, cfg: 
 			}
 
 			fft_power_spectrum_shifted(&e.band_fft, e.fft_ordered, e.fft_work, e.fft_power)
-			band := AMATEUR_CW_BANDS[clamp(cfg.band_index, 0, NUM_AMATEUR_BANDS - 1)]
+			// Independent of the selected channel filter and its noise bandwidth.
+			bin := BAND_FFT_SIZE/2 + int(math.round(off_hz/BAND_BIN_HZ))
+			psd := local_noise_power(e.fft_power, bin) / (math.LN2*BAND_BIN_HZ*e.band_fft.win_enbw)
+			if e.noise_psd == 0 { e.noise_psd = psd }
+			e.noise_psd += 0.20 * (psd-e.noise_psd)
+			lo, hi := station_search_range(cfg)
 			win_sec := INTEGRATION_SECONDS[cfg.int_window]
 			curr_gain_db := sdr_get_live_gain_db(e.sdr_hw, cfg)
 			dbm_offset := (-curr_gain_db + 6.0) if (cfg.source == .SDRplay_Live && e.sdr_hw.streaming) else -42.0
@@ -394,12 +516,12 @@ dsp_process_240k_block :: proc(e: ^DSP_Engine, samples_240k: []complex128, cfg: 
 				e.fft_power,
 				win_sec,
 				cfg.center_freq_hz,
-				band.cw_start_hz,
-				band.cw_end_hz,
+				lo, hi,
 				cfg.spur_reject,
 				dbm_offset,
 				e.active_stations[:],
 			)
+			dsp_update_spur_notch(e, cfg, bin)
 			e.waterfall_seq += 1
 			fft_updated = true
 		}
@@ -432,32 +554,27 @@ dsp_process_240k_block :: proc(e: ^DSP_Engine, samples_240k: []complex128, cfg: 
 		ch_p := real(filt_iq) * real(filt_iq) + imag(filt_iq) * imag(filt_iq)
 		e.s_meter_power = 0.992 * e.s_meter_power + 0.008 * ch_p
 
+		// Notch at complex baseband so the rejected carrier cannot take
+		// over the AFC. The unmodified RF spectrum and meter stay available.
+		if cfg.manual_notch { filt_iq = notch_process(&e.manual_notch, filt_iq) }
+
 		// 8. STFT Ephraim-Malah MMSE-LSA Spectral Noise Reduction (complex128)
-		nr_iq := spectral_nr_process(&e.spectral_nr, filt_iq, cfg.nr_enable, cfg.nr_strength)
+		nr_iq := spectral_nr_process(&e.spectral_nr, filt_iq, cfg.nr_enable, cfg.nr_strength, e.noise_psd)
 
 		// 9. Intel Core Ultra 9 Multi-Core Lock-In & Phase-Coherent By-Ear Enhancer
+		if cfg.spur_reject && e.spur_notch.alpha > 0 {
+			filt_iq = notch_process(&e.spur_notch, filt_iq)
+		}
 		wpm_use := e.decoder.wpm if cfg.decoder_auto_wpm else cfg.decoder_fixed_wpm
 		enh_audio, key_prob := coherent_enhancer_step(
-			&e.enhancer,
-			e.lockin_pool,
-			s_12k,      // Pre-filter IQ (unused by lock-in; post-filter filt_iq prevents spur hijacking!)
-			filt_iq,    // Linear narrowband filtered IQ (feeds lock-in + Neyman-Pearson optimal matched detection)
-			nr_iq,      // Spectral-NR processed IQ (cleanest natural audio component)
-			cfg.cw_pitch_hz,
-			cfg.enhance_mode,
-			cfg.regen_blend,
-			cfg.coherent_track,
-			wpm_use,
-			cfg.filter_bw_hz,
+			&e.enhancer, e.lockin_pool, filt_iq, nr_iq, cfg, e.noise_psd,
+			wpm_use, cfg.decoder_auto_wpm && e.decoder.on_hist_count < 4,
 		)
 
-		// 10. Audio Peak Filter (APF), Manual Notch, LMS Auto-Notch (ANF)
+		// 10. Audio Peak Filter (APF) and LMS Auto-Notch (ANF)
 		aud := enh_audio
 		if cfg.apf_enable {
 			aud = biquad_real_process(&e.apf_biquad, aud)
-		}
-		if cfg.manual_notch {
-			aud = biquad_real_process(&e.notch_biquad, aud)
 		}
 		aud = anf_process(&e.anf, aud, cfg.anf_enable)
 
@@ -486,7 +603,7 @@ dsp_process_240k_block :: proc(e: ^DSP_Engine, samples_240k: []complex128, cfg: 
 		// Hand off newly decoded callsigns to async official online registry lookup (zero blocking!)
 		if e.decoder.pending_lookup_ready {
 			e.decoder.pending_lookup_ready = false
-			if cfg.online_callsign_lookup && e.lookup_eng != nil && e.decoder.pending_lookup_len >= 3 {
+			if cfg.online_callsign_lookup && e.lookup_eng != nil && cfg.source == .SDRplay_Live && e.decoder.pending_lookup_len >= 3 {
 				callsign_lookup_enqueue(e.lookup_eng, string(e.decoder.pending_lookup_buf[:e.decoder.pending_lookup_len]))
 			}
 		}
@@ -610,14 +727,15 @@ dsp_publish_snapshot :: proc(e: ^DSP_Engine, cfg: ^Receiver_Config) {
 			}
 		}
 		for ch in 0 ..< LOCKIN_BANK_CHANNELS {
-			snap.lockin_power[ch] = clamp(max(e.lockin_pool.coh_avg[ch], 0.0) / max_coh, 0.0, 1.0)
+			display_ch := ch if cfg.sideband == .CW_U else LOCKIN_BANK_CHANNELS-1-ch
+			snap.lockin_power[display_ch] = clamp(max(e.lockin_pool.coh_avg[ch], 0.0) / max_coh, 0.0, 1.0)
 		}
-		snap.lockin_peak_hz   = e.lockin_pool.peak_offset_hz
+		snap.lockin_peak_hz   = e.lockin_pool.peak_offset_hz * (1 if cfg.sideband == .CW_U else -1)
 		snap.lockin_coherence = e.lockin_pool.peak_coherence
 		snap.cpu_worker_count = e.lockin_pool.worker_count
 	}
 
-	// Calibrated Antenna Power (-dBm) & S-meter:
+	// Estimated Antenna Power (-dBm) & S-meter:
 	//   Live SDRplay RSPdx-R2 (14-bit signed [-8192..8191] normalized by /32768 -> -6 dB scale):
 	//     P_dBm = P_dBFS - curr_gain_db + 6.0
 	//   HF Simulator mode: -42.0 dB offset maps -90 dBFS noise floor to realistic -132 dBm
@@ -642,7 +760,8 @@ dsp_publish_snapshot :: proc(e: ^DSP_Engine, cfg: ^Receiver_Config) {
 	snap.raw_snr_db       = e.enhancer.raw_snr_db
 	snap.enhanced_snr_db  = e.enhancer.enhanced_snr_db
 	snap.snr_gain_db      = e.enhancer.snr_gain_db
-	snap.zero_beat_err_hz = e.enhancer.carrier_off_hz
+	snap.tune_freq_hz = cfg.tune_freq_hz
+	snap.zero_beat_err_hz = e.enhancer.carrier_off_hz * (1 if cfg.sideband == .CW_U else -1)
 	snap.carrier_locked   = e.enhancer.carrier_locked
 	snap.key_down         = e.decoder.key_down
 	snap.key_prob         = e.enhancer.key_prob
@@ -692,6 +811,18 @@ dsp_publish_snapshot :: proc(e: ^DSP_Engine, cfg: ^Receiver_Config) {
 	sync.mutex_unlock(&e.shared.snap_mutex)
 }
 
+// Consume one contiguous run from the SDR callback. Keep this path
+// identical for hardware and injected signed IQ in the integration test.
+dsp_process_sdr_block :: proc(e: ^DSP_Engine, cfg: ^Receiver_Config) -> bool {
+	n, gap := sdr_hardware_read_complex128(e.sdr_hw, e.buf_6m)
+	if n == 0 { return false }
+	if gap { dsp_reset_path(e, true) }
+	n12 := complex_decimator_process_block(&e.decim1, e.buf_6m[:n], e.buf_1_2m)
+	n240 := complex_decimator_process_block(&e.decim2, e.buf_1_2m[:n12], e.buf_240k)
+	dsp_process_240k_block(e, e.buf_240k[:n240], cfg)
+	return true
+}
+
 // Main real-time DSP thread procedure
 dsp_worker_thread_proc :: proc(t: ^thread.Thread) {
 	e := (^DSP_Engine)(t.data)
@@ -716,7 +847,15 @@ dsp_worker_thread_proc :: proc(t: ^thread.Thread) {
 	prev_total_s  := u64(0)
 	sim_sample_rem := 0.0
 
-	for e.shared.running {
+	for sync.atomic_load_explicit(&e.shared.running, .Acquire) {
+		free_all(context.temp_allocator)
+		if cfg.source == .SDRplay_Live && (!e.sdr_hw.streaming || sync.atomic_load_explicit(&e.sdr_hw.device_lost, .Relaxed) != 0) {
+			fmt.eprintln("[SDRplay] Live stream lost, switching to simulator")
+			sync.mutex_lock(&e.shared.cfg_mutex)
+			e.shared.cfg.source = .Simulator_HF
+			e.shared.cfg_version += 1
+			sync.mutex_unlock(&e.shared.cfg_mutex)
+		}
 		loop_start := time.now()
 
 		// Pull latest receiver config under mutex
@@ -742,10 +881,8 @@ dsp_worker_thread_proc :: proc(t: ^thread.Thread) {
 
 			// Handle source switching (Live SDR <-> Simulator)
 			if new_cfg.source != e.last_cfg.source {
-				radiometer_reset(&e.radiometer)
-				lockin_pool_reset(e.lockin_pool)
-				coherent_enhancer_reset(&e.enhancer)
-				morse_decoder_reset_timing(&e.decoder)
+				prev_total_s, sim_sample_rem = 0, 0
+				rate_timer, sim_last_tick = time.now(), time.now()
 				if new_cfg.source == .SDRplay_Live {
 					if !sdr_hardware_start(e.sdr_hw, &new_cfg) {
 						sync.mutex_lock(&e.shared.cfg_mutex)
@@ -759,20 +896,7 @@ dsp_worker_thread_proc :: proc(t: ^thread.Thread) {
 				}
 			}
 
-			// Reset integration & lock-in when switching bands or center LO
-			if new_cfg.band_index != e.last_cfg.band_index ||
-			   math.abs(new_cfg.center_freq_hz - e.last_cfg.center_freq_hz) > 100.0 {
-				radiometer_reset(&e.radiometer)
-				lockin_pool_reset(e.lockin_pool)
-				coherent_enhancer_reset(&e.enhancer)
-				morse_decoder_reset_timing(&e.decoder)
-			} else if math.abs(new_cfg.tune_freq_hz - e.last_cfg.tune_freq_hz) > 45.0 {
-				// Tuned to a new narrowband CW station — reset lock-in, NR & decoder timing for fast re-lock!
-				lockin_pool_reset(e.lockin_pool)
-				coherent_enhancer_reset(&e.enhancer)
-				spectral_nr_reset(&e.spectral_nr)
-				morse_decoder_reset_timing(&e.decoder)
-			}
+			dsp_apply_tuning(e, &new_cfg)
 
 			// Reconfigure filters if any filter parameter changed
 			if new_cfg.filter_type     != e.last_cfg.filter_type     ||
@@ -786,8 +910,9 @@ dsp_worker_thread_proc :: proc(t: ^thread.Thread) {
 				dsp_reconfigure_filters(e, &new_cfg)
 			}
 
-			if e.sdr_hw.streaming {
-				sdr_hardware_apply_updates(e.sdr_hw, &new_cfg)
+			if e.sdr_hw.streaming && sdr_hardware_apply_updates(e.sdr_hw, &new_cfg) {
+				dsp_reset_path(e, true)
+				prev_total_s, rate_timer = 0, time.now()
 			}
 
 			cfg = new_cfg
@@ -798,21 +923,15 @@ dsp_worker_thread_proc :: proc(t: ^thread.Thread) {
 		}
 
 		// Periodically refresh Matched CW filter if WPM changes significantly
-		if cfg.filter_type == .Matched_CW && math.abs(e.cw_filter.matched_wpm - e.decoder.wpm) > 2.0 {
+		wpm := e.decoder.wpm if cfg.decoder_auto_wpm else cfg.decoder_fixed_wpm
+		if cfg.filter_type == .Matched_CW && math.abs(e.cw_filter.matched_wpm - wpm) >= 1.0 {
 			dsp_reconfigure_filters(e, &cfg)
 		}
 
 		// Process live SDRplay 6 MSPS 14-bit IQ stream OR Real-Time HF CW Simulator
-		if cfg.source == .SDRplay_Live && e.sdr_hw.streaming {
-			n6m := sdr_hardware_read_complex128(e.sdr_hw, e.buf_6m)
-			if n6m > 0 {
-				// 6.000 MSPS -> 1.200 MSPS -> 240 kSPS in pure complex128!
-				n12 := complex_decimator_process_block(&e.decim1, e.buf_6m[:n6m], e.buf_1_2m)
-				n240 := complex_decimator_process_block(&e.decim2, e.buf_1_2m[:n12], e.buf_240k)
-				if n240 > 0 {
-					dsp_process_240k_block(e, e.buf_240k[:n240], &cfg)
-				}
-			} else {
+		if cfg.source == .SDRplay_Live {
+			if !e.sdr_hw.streaming { continue }
+			if !dsp_process_sdr_block(e, &cfg) {
 				time.sleep(1 * time.Millisecond)
 			}
 
@@ -820,6 +939,7 @@ dsp_worker_thread_proc :: proc(t: ^thread.Thread) {
 			if time.duration_seconds(time.since(rate_timer)) >= 1.0 {
 				tot := sync.atomic_load_explicit(&e.sdr_hw.total_samples, .Relaxed)
 				dt_r := time.duration_seconds(time.since(rate_timer))
+				if tot < prev_total_s { prev_total_s = 0 }
 				sps := f64(tot - prev_total_s) / max(dt_r, 1e-3)
 				prev_total_s = tot
 				rate_timer = time.now()
@@ -830,7 +950,7 @@ dsp_worker_thread_proc :: proc(t: ^thread.Thread) {
 		} else {
 			// Real-time paced 240 kSPS HF CW Simulator
 			now := time.now()
-			dt_s := clamp(time.duration_seconds(time.since(sim_last_tick)), 0.001, 0.030)
+			dt_s := clamp(time.duration_seconds(time.since(sim_last_tick)), 0.0, 0.030)
 			sim_last_tick = now
 			sim_sample_rem += dt_s * BAND_IQ_RATE_HZ
 			want := min(int(sim_sample_rem), len(e.buf_240k))
@@ -915,7 +1035,7 @@ run_dsp_selftest :: proc() -> bool {
 	{
 		fb := cw_filter_init(CW_PROC_RATE_HZ)
 		apf_dummy := design_peaking_apf(650.0, CW_PROC_RATE_HZ, 10.0, 0.0)
-		notch_dummy := design_notch_biquad(900.0, CW_PROC_RATE_HZ, 18.0)
+		notch_dummy: Complex_Notch
 		resp: [FILTER_RESP_POINTS]f64
 
 		filt_ok := true
@@ -939,9 +1059,9 @@ run_dsp_selftest :: proc() -> bool {
 		lat_ny, lon_ny, _, _, _, _, ok_ny := maidenhead_to_latlon("FN30")
 		lat_ty, lon_ty, _, _, _, _, ok_ty := maidenhead_to_latlon("PM95")
 		lat_sy, lon_sy, _, _, _, _, ok_sy := maidenhead_to_latlon("QF56")
-		d_ny, az_ny := great_circle_distance_bearing(LISBON_LAT_DEG, LISBON_LON_DEG, lat_ny, lon_ny)
-		d_ty, az_ty := great_circle_distance_bearing(LISBON_LAT_DEG, LISBON_LON_DEG, lat_ty, lon_ty)
-		d_sy, az_sy := great_circle_distance_bearing(LISBON_LAT_DEG, LISBON_LON_DEG, lat_sy, lon_sy)
+		d_ny, _ := great_circle_distance_bearing(LISBON_LAT_DEG, LISBON_LON_DEG, lat_ny, lon_ny)
+		d_ty, _ := great_circle_distance_bearing(LISBON_LAT_DEG, LISBON_LON_DEG, lat_ty, lon_ty)
+		d_sy, _ := great_circle_distance_bearing(LISBON_LAT_DEG, LISBON_LON_DEG, lat_sy, lon_sy)
 		c_ny, k_ny, _ := nearest_city_and_country(lat_ny, lon_ny)
 		c_ty, k_ty, _ := nearest_city_and_country(lat_ty, lon_ty)
 		c_sy, k_sy, _ := nearest_city_and_country(lat_sy, lon_sy)
@@ -1020,7 +1140,7 @@ run_dsp_selftest :: proc() -> bool {
 		pm95_plotted := false
 		for i in 0 ..< eng.decoder.contact_count {
 			g := string(eng.decoder.contacts[i].grid_buf[:eng.decoder.contacts[i].grid_len])
-			if g == "PM95" {
+			if g == "PM95" && string(eng.decoder.contacts[i].call_buf[:eng.decoder.contacts[i].call_len]) == "JA1XYZ" && eng.decoder.contacts[i].is_exact_grid {
 				pm95_plotted = true
 				fmt.printfln("         World Map auto-plotted: %s (%s) — %.0f km from Lisbon (Az %.1f deg)",
 					g, string(eng.decoder.contacts[i].call_buf[:eng.decoder.contacts[i].call_len]),
@@ -1035,7 +1155,7 @@ run_dsp_selftest :: proc() -> bool {
 			eng.enhancer.carrier_off_hz, eng.decoder.wpm, eng.enhancer.snr_gain_db)
 		fmt.printfln("         Decoded -9.0 dB Sub-Noise Text: \"%s\"", dec_str)
 
-		pass4 := det_tokyo && det_sydney && det_cape && lock_ok && pm95_plotted
+		pass4 := det_tokyo && det_sydney && det_cape && lock_ok && pm95_plotted && strings.contains(dec_str, "JA1XYZ PM95 TOKYO JAPAN K")
 		fmt.printfln("[Test 4] Sub-Noise Radiometer (-16.5 dB) + Ultra 9 Lock-In + Auto-Decode + World Map -> %s",
 			"PASS" if pass4 else "FAIL")
 		if !pass4 { all_ok = false }
@@ -1187,7 +1307,7 @@ run_dsp_selftest :: proc() -> bool {
 			eng.radiometer.is_steady_spur[spur_bin], eng.radiometer.is_steady_spur[oh2b_bin], eng.enhancer.carrier_off_hz)
 		fmt.printfln("         Decoded 10m High-Noise Text: \"%s\"", dec5)
 
-		pass5 := spur_rejected && oh2b_detected && finland_plotted && rfi_mask_ok
+		pass5 := spur_rejected && oh2b_detected && finland_plotted && rfi_mask_ok && strings.contains(dec5, oh2b_msg)
 		fmt.printfln("[Test 5] High-Noise 10m (+30dB) + Spur Rejection + OH2B Callsign TX-Origin Map Plot -> %s",
 			"PASS" if pass5 else "FAIL")
 		if !pass5 { all_ok = false }
@@ -1222,7 +1342,7 @@ run_dsp_selftest :: proc() -> bool {
 		g6 := latlon_to_maidenhead(clat, clon, &g6_buf)
 		ct_ok := ok_r && clok && len(g6) == 6 && g6[:4] == "IN50"
 
-		pass6 := geo_hi_ok && ok_h && ok_c && w1aw_ok && ct_ok
+		pass6 := geo_hi_ok && ok_h && ok_c && r_c.has_latlon && w1aw_ok && ct_ok
 		fmt.printfln("         1:50m High-Res Map: %d coast rings, %d borders (%d vertices) | Online Reg W1AW -> %s [%s] (%s), CT1TEST -> COIMBRA [%s]",
 			len(geo.coast_rings), len(geo.border_lines), len(geo.all_pts),
 			string(w1aw_mc.region_buf[:w1aw_mc.region_len]), string(w1aw_mc.grid_buf[:w1aw_mc.grid_len]),
@@ -1234,8 +1354,7 @@ run_dsp_selftest :: proc() -> bool {
 
 	// --- Test 7: Full 6.000 MSPS -> 240 kSPS Anti-Aliasing, IQ Image & Zero-Comb SFDR Proof ---
 	{
-		d1 := complex_decimator_init(STAGE1_DECIM, 45, 0.092, 9.5)
-		d2 := complex_decimator_init(STAGE2_DECIM, 115, 0.096, 9.5)
+		d1, d2 := front_end_decimators()
 		defer complex_decimator_destroy(&d1)
 		defer complex_decimator_destroy(&d2)
 		dc := dc_iq_init(4.0e-5)
@@ -1343,6 +1462,15 @@ run_dsp_selftest :: proc() -> bool {
 	}
 
 	fmt.println("=========================================================================")
+	if !test_morse_timing() { all_ok = false }
+	if !test_idle_channel() { all_ok = false }
+	if !test_radio_copy() { all_ok = false }
+	if !test_filter_edges() { all_ok = false }
+	if !test_audio_path() { all_ok = false }
+	if !test_stream_boundaries() { all_ok = false }
+	if !test_sdr_to_audio() { all_ok = false }
+	if !test_offset_comb() { all_ok = false }
+	if !test_decoder_selection() { all_ok = false }
 	fmt.printfln("  SELF-TEST SUMMARY: %s", "*** ALL TESTS PASSED ***" if all_ok else "*** SOME TESTS FAILED ***")
 	fmt.println("=========================================================================")
 	return all_ok

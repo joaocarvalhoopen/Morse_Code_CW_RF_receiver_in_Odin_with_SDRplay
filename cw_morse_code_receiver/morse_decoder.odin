@@ -12,7 +12,7 @@ import "core:time"
 //   - Complete ITU-R M.1677-1 International Morse Code table (A-Z, 0-9, punct)
 //   - Portuguese & European extended ITU Morse characters (C-cedilla, E-acute, etc.)
 //   - Amateur radio prosigns (<AR>, <BT>, <SK>, <KN>, <AS>, <BK>, <SOS>)
-//   - Online adaptive bimodal WPM speed tracking (5 WPM .. 60 WPM)
+//   - Adaptive mark and space WPM tracking (5 WPM .. 60 WPM)
 //   - Hysteresis noise/fade rejection & Farnsworth spacing support
 //   - Real-time Double-Paddle Iambic Key event emitter (DIT = left, DAH = right)
 //   - Real-time Callsign & Maidenhead Grid Locator parser (4-char and 6-char)
@@ -85,7 +85,7 @@ char_to_morse :: proc(ch: u8) -> string {
 	return ""
 }
 
-DURATION_HIST_LEN :: 32
+DURATION_HIST_LEN :: 16
 
 Morse_Decoder :: struct {
 	fs:               f64,
@@ -97,6 +97,11 @@ Morse_Decoder :: struct {
 	wpm:              f64,
 	confidence:       f64,
 	on_hist:          [DURATION_HIST_LEN]f64,
+	off_hist:         [DURATION_HIST_LEN]f64,
+	pending:          int,
+	spacing:          f64,
+	gap_count:        int,
+	disabled:         bool,
 	on_hist_count:    int,
 	on_hist_pos:      int,
 
@@ -146,6 +151,7 @@ Morse_Decoder :: struct {
 morse_decoder_init :: proc(fs: f64 = CW_PROC_RATE_HZ) -> Morse_Decoder {
 	d := Morse_Decoder {
 		fs               = fs,
+		spacing          = 1,
 		dit_sec          = 0.060, // 20 WPM default (T_dit = 1.2 / 20 = 0.060 s)
 		dah_sec          = 0.180,
 		wpm              = 20.0,
@@ -158,94 +164,121 @@ morse_decoder_init :: proc(fs: f64 = CW_PROC_RATE_HZ) -> Morse_Decoder {
 }
 
 morse_decoder_clear_text :: proc(d: ^Morse_Decoder) {
-	d.sym_len = 0
+	morse_decoder_reset_timing(d)
 	d.text_len = 0
-	d.tok_len = 0
-	d.prev_tok_len = 0
 	d.text_seq += 1
 }
 
 morse_decoder_reset_timing :: proc(d: ^Morse_Decoder) {
-	d.on_hist_count = 0
-	d.on_hist_pos = 0
-	d.sym_len = 0
-	d.tok_len = 0
-	d.key_down = false
-	d.raw_down = false
-	d.pend_dur_sec = 0.0
-	d.state_dur_sec = 0.0
-	d.char_flushed = true
-	d.word_flushed = true
+	d.on_hist_count, d.on_hist_pos, d.pending = 0, 0, 0
+	d.sym_len, d.tok_len, d.prev_tok_len = 0, 0, 0
+	d.last_call_len, d.last_grid_len = 0, 0
+	d.pending_lookup_ready = false
+	d.key_down, d.raw_down = false, false
+	d.pend_dur_sec, d.state_dur_sec = 0, 0
+	d.char_flushed, d.word_flushed = true, true
 	d.active_element = .None
+	d.dit_sec, d.dah_sec, d.wpm = 0.06, 0.18, 20
+	d.confidence, d.spacing = 0, 1
+	d.gap_count = 0
 }
 
-// Re-estimate T_dit and T_dah from recent ON-pulse durations using outlier-immune percentile 2-means
-morse_update_wpm_clusters :: proc(d: ^Morse_Decoder, dur: f64) {
-	// Reject implausible pulses (< 22 ms = 55 WPM, or > 800 ms = <4.5 WPM)
-	if dur < 0.022 || dur > 0.800 {
-		return
-	}
-
-	d.on_hist[d.on_hist_pos] = dur
-	d.on_hist_pos = (d.on_hist_pos + 1) % DURATION_HIST_LEN
-	if d.on_hist_count < DURATION_HIST_LEN {
-		d.on_hist_count += 1
-	}
-
-	if d.on_hist_count < 6 {
-		return
-	}
-
-	// Copy & sort history (N <= 32) so initial centroids use 25th & 80th percentiles (100% glitch-immune!)
-	sorted: [DURATION_HIST_LEN]f64
+// Score recent marks AND the following spaces. A row of dashes has no
+// short marks but still has one-unit spaces. Cap individual residuals so a
+// single static crash or missed edge cannot set the speed.
+morse_fit_clock :: proc(d: ^Morse_Decoder) {
 	n := d.on_hist_count
-	for i in 0 ..< n {
-		sorted[i] = d.on_hist[i]
-	}
-	for i in 1 ..< n {
-		k := sorted[i]
-		j := i - 1
-		for j >= 0 && sorted[j] > k {
-			sorted[j + 1] = sorted[j]
-			j -= 1
+	if n < 2 { return }
+	best, best_wpm := 1.0e30, d.wpm
+	for half_wpm in 10 ..= 120 {
+		wpm := 0.5 * f64(half_wpm)
+		u := 1.2 / wpm
+		score := 0.0
+		for j in 0 ..< n {
+			k := (d.on_hist_pos - 1 - j + DURATION_HIST_LEN) % DURATION_HIST_LEN
+			m := d.on_hist[k] / u
+			mark_err := min(math.abs(m-1), math.abs(m-3)*0.6)
+			cost := min(mark_err * mark_err, 0.65)
+			if g := d.off_hist[k] / u; g > 0 {
+				// Extra character and word spacing is allowed (Farnsworth).
+				space_err := min(math.abs(g-1), math.abs(g-3)*0.55)
+				cost += min(space_err*space_err, 0.10 if g > 3 else 0.50)
+				if g >= 2 { cost += 0.04 }
+			}
+			score += cost * (1.0 if j < 6 else 0.35)
 		}
-		sorted[j + 1] = k
+		if n >= 5 { score += min(math.abs(wpm/d.wpm-1), 1.0)*0.2 }
+		if score < best { best, best_wpm = score, wpm }
 	}
+	d.wpm = best_wpm
+	d.dit_sec = 1.2 / d.wpm
+	d.dah_sec = 3*d.dit_sec
+	d.confidence = clamp(1 - best / (0.25*f64(n)), 0, 1) * min(1.0, f64(n)/8)
+}
 
-	p20 := sorted[n / 5]
-	p80 := sorted[(n * 4) / 5]
-
-	// Check if we have seen BOTH dits and dahs (ratio > 1.80)
-	if p80 > p20 * 1.80 {
-		c_dit := p20
-		c_dah := p80
-		lo_start := n / 12
-		// 6 iterations of 1D 2-means using robust CLUSTER MEDIANS (immune to merged-pulse outliers!)
-		for _ in 0 ..< 6 {
-			thresh := 0.5 * (c_dit + c_dah)
-			split_idx := lo_start
-			for split_idx < n && sorted[split_idx] < thresh {
-				split_idx += 1
-			}
-			cnt_lo := split_idx - lo_start
-			cnt_hi := n - split_idx
-			if cnt_lo > 0 {
-				c_dit = sorted[lo_start + cnt_lo / 2]
-			}
-			if cnt_hi > 0 {
-				c_dah = sorted[split_idx + cnt_hi / 2]
-			}
+morse_finish_char :: proc(d: ^Morse_Decoder, freq_hz, snr_db: f64) {
+	if d.char_flushed || d.sym_len == 0 { return }
+	decoded := morse_lookup(string(d.sym_buf[:d.sym_len]))
+	morse_append_text(d, decoded)
+	d.sym_len, d.char_flushed = 0, true
+	if len(decoded) == 1 && ((decoded[0] >= 'A' && decoded[0] <= 'Z') ||
+	   (decoded[0] >= '0' && decoded[0] <= '9') || decoded[0] == '/') {
+		if d.tok_len < len(d.tok_buf) {
+			d.tok_buf[d.tok_len] = decoded[0]
+			d.tok_len += 1
 		}
+	} else {
+		morse_process_token(d, freq_hz, snr_db)
+	}
+}
 
-		// Verify physical Morse ratio (ideally 3.0; allow 2.1 .. 4.2 for hand-sent CW!)
-		ratio := c_dah / max(c_dit, 1e-6)
-		if ratio >= 2.1 && ratio <= 4.2 {
-			new_dit := clamp(c_dit, 0.022, 0.240)
-			d.dit_sec = 0.70 * d.dit_sec + 0.30 * new_dit
-			d.dah_sec = 0.70 * d.dah_sec + 0.30 * clamp(c_dah, d.dit_sec * 2.2, d.dit_sec * 4.0)
-			d.wpm = clamp(1.2 / d.dit_sec, 5.0, 55.0)
-			err := math.abs(ratio - 3.0) / 1.5
-			d.confidence = clamp(1.0 - err * 0.5, 0.35, 0.99)
+morse_check_gap :: proc(d: ^Morse_Decoder, gap, freq_hz, snr_db: f64, complete: bool) {
+	units := gap / d.dit_sec
+	if units < 1.95 { return }
+	morse_finish_char(d, freq_hz, snr_db)
+	if d.word_flushed { return }
+	// Compact contest exchanges can leave only five units between
+	// words. Decide using the previous spacing estimate, before a long
+	// gap can teach the decoder to join two calls. Keep the wider
+	// threshold while acquiring or when Farnsworth spacing is evident.
+	word_gap := 4.9*d.spacing
+	if d.gap_count == 0 {
+		word_gap = 6.0
+	} else if d.spacing < 1.15 {
+		word_gap = 4.25*d.spacing
+	}
+	if units >= word_gap {
+		morse_process_token(d, freq_hz, snr_db)
+		morse_append_text(d, " ")
+		d.word_flushed = true
+		return
+	}
+	// Learn the character spacing independently. Only use completed gaps,
+	// never a word pause or an idle receiver as a clock reference.
+	if complete {
+		scale := clamp(units/3, 1.0, 3.0)
+		d.spacing += (scale-d.spacing) * (1.0 if d.gap_count == 0 else 0.25)
+		d.gap_count += 1
+	}
+}
+
+// Hold only the first few marks while the clock is ambiguous. Replay them
+// in order once the spacing is known, including their original boundaries.
+morse_emit_pending :: proc(d: ^Morse_Decoder, freq_hz, snr_db: f64) {
+	for d.pending > 0 {
+		k := (d.on_hist_pos - d.pending + DURATION_HIST_LEN) % DURATION_HIST_LEN
+		d.pending -= 1
+		dur := d.on_hist[k]
+		if dur < d.dit_sec*0.36 || dur > d.dit_sec*4.8 { continue }
+		elem: Paddle_Element = .Dah if dur >= 2*d.dit_sec else .Dit
+		if d.sym_len < len(d.sym_buf) {
+			d.sym_buf[d.sym_len] = '-' if elem == .Dah else '.'
+			d.sym_len += 1
+		}
+		morse_emit_paddle(d, elem, dur)
+		d.char_flushed, d.word_flushed = false, false
+		if d.off_hist[k] > 0 {
+			morse_check_gap(d, d.off_hist[k], freq_hz, snr_db, true)
 		}
 	}
 }
@@ -293,10 +326,17 @@ is_probable_callsign :: proc(tok: string) -> bool {
 	if slash >= 0 {
 		left  := tok[:slash]
 		right := tok[slash + 1:]
-		if len(left) == 0 || len(right) == 0 {
+		if len(left) == 0 || len(right) == 0 || strings.index_byte(right, '/') >= 0 {
 			return false
 		}
-		core = right if (len(left) <= 4 && len(right) >= 4) else left
+		if len(left) <= 4 && len(right) >= 4 {
+			core = right
+		} else if len(right) > 3 {
+			return false
+		}
+		for c in transmute([]u8)tok {
+			if c != '/' && !(c >= 'A' && c <= 'Z') && !(c >= '0' && c <= '9') { return false }
+		}
 	}
 
 	if len(core) < 3 || len(core) > 8 {
@@ -330,7 +370,7 @@ is_probable_callsign :: proc(tok: string) -> bool {
 	}
 
 	// Optional second digit in special event calls (e.g. TM100CW)
-	if suffix_start < len(core) && is_digit(core[suffix_start]) {
+	for suffix_start < len(core) && suffix_start < 5 && is_digit(core[suffix_start]) {
 		suffix_start += 1
 	}
 	if suffix_start >= len(core) || (len(core) - suffix_start) > 4 {
@@ -364,9 +404,11 @@ morse_process_token :: proc(d: ^Morse_Decoder, freq_hz: f64, snr_db: f64) {
 		}
 		call_str := string(d.last_call_buf[:d.last_call_len])
 		register_map_contact(d, tok, call_str, freq_hz, snr_db, true)
-	} else if ((prev == "DE" || prev == "CQ" || prev == "TEST" || prev == "VVV") && is_probable_callsign(tok)) ||
-	          (is_probable_callsign(tok) && len(tok) >= 4) {
+	} else if is_probable_callsign(tok) &&
+	          (prev == "DE" || prev == "CQ" || prev == "TEST" || prev == "VVV" ||
+	           prev == tok || (len(tok) >= 4 && d.confidence >= 0.55)) {
 		// Valid ITU amateur radio callsign detected!
+		if tok != string(d.last_call_buf[:d.last_call_len]) { d.last_grid_len = 0 }
 		d.last_call_len = min(len(tok), len(d.last_call_buf))
 		for i in 0 ..< d.last_call_len {
 			d.last_call_buf[i] = tok[i]
@@ -508,10 +550,11 @@ register_map_contact :: proc(
 		same_call := len(callsign) > 0 && strings.equal_fold(c_old, c_new)
 		same_grid := strings.equal_fold(g_old, g_new)
 		if same_call {
-			if old.is_exact_grid && !is_exact_grid {
+			if (old.is_exact_grid || old.is_online_reg) && !is_exact_grid {
 				// Already have exact grid for this callsign; refresh UTC time, timestamp & SNR and select it!
 				d.contacts[i].timestamp_sec = d.time_sec
 				d.contacts[i].snr_db = snr_db
+				d.contacts[i].freq_hz = freq_hz
 				d.contacts[i].utc_unix_sec = mc.utc_unix_sec
 				d.contacts[i].utc_time_buf = mc.utc_time_buf
 				d.contacts[i].utc_time_len = mc.utc_time_len
@@ -524,7 +567,7 @@ register_map_contact :: proc(
 			d.selected_contact = i
 			return
 		}
-		if same_grid && is_exact_grid {
+		if same_grid && is_exact_grid && c_old == "CW STN" {
 			d.contacts[i] = mc
 			d.selected_contact = i
 			return
@@ -566,6 +609,12 @@ morse_apply_online_lookup :: proc(d: ^Morse_Decoder, res_in: Callsign_Online_Res
 			continue
 		}
 
+		// A portable operation may be far from the registered address.
+		if mc.is_exact_grid {
+			if !res.has_latlon { continue }
+			km, _ := great_circle_distance_bearing(mc.lat_deg, mc.lon_deg, res.lat_deg, res.lon_deg)
+			if km >= 250 { continue }
+		}
 		mc.is_online_reg = true
 		mc.reg_source_len = min(len(src_s), len(mc.reg_source_buf))
 		for k in 0 ..< mc.reg_source_len { mc.reg_source_buf[k] = src_s[k] }
@@ -642,121 +691,81 @@ morse_emit_paddle :: proc(d: ^Morse_Decoder, elem: Paddle_Element, dur_s: f64) {
 	d.paddle_write_idx += 1
 }
 
-// Feed one sample of Bayesian key-down probability (at CW_PROC_RATE_HZ = 12,000 Hz)
+// Feed a soft key decision. Timestamp each accepted edge at the start of
+// the candidate run, even if the debounce length changes with speed.
 morse_decoder_step :: proc(
-	d: ^Morse_Decoder,
-	key_prob: f64,
-	enabled: bool,
-	auto_wpm: bool,
-	fixed_wpm: f64,
-	freq_hz: f64,
-	snr_db: f64,
+	d: ^Morse_Decoder, key_prob: f64, enabled, auto_wpm: bool, fixed_wpm, freq_hz, snr_db: f64,
 ) {
 	dt := 1.0 / d.fs
 	d.time_sec += dt
-
 	if !enabled {
-		d.active_element = .None
+		if !d.disabled {
+			morse_decoder_reset_timing(d)
+			d.disabled = true
+		}
 		return
 	}
-
+	d.disabled = false
 	if !auto_wpm {
-		d.wpm = clamp(fixed_wpm, 5.0, 60.0)
+		d.wpm = clamp(fixed_wpm, 5, 60)
 		d.dit_sec = 1.2 / d.wpm
-		d.dah_sec = 3.0 * d.dit_sec
-		d.confidence = 0.90
+		d.dah_sec = 3*d.dit_sec
 	}
-
-	// Hysteresis Schmitt trigger + symmetric debounce (bridges short noise fades mid-dah & rejects spikes!)
-	thresh_hi :: 0.60
-	thresh_lo :: 0.40
-	if !d.raw_down && key_prob >= thresh_hi {
-		d.raw_down = true
-	} else if d.raw_down && key_prob <= thresh_lo {
-		d.raw_down = false
-	}
-
-	// Require a state flip to persist for at least 0.26 * T_dit (e.g. 19.5 ms at 16 WPM) before committing!
-	debounce_sec := clamp(d.dit_sec * 0.26, 0.007, 0.022)
-	new_down := d.key_down
+	if key_prob >= 0.60 { d.raw_down = true }
+	if key_prob <= 0.40 { d.raw_down = false }
 	if d.raw_down != d.key_down {
 		d.pend_dur_sec += dt
-		if d.pend_dur_sec >= debounce_sec {
-			new_down = d.raw_down
-			d.pend_dur_sec = 0.0
-		}
 	} else {
-		d.pend_dur_sec = 0.0
+		d.pend_dur_sec = 0
 	}
 
-	if new_down == d.key_down {
-		d.state_dur_sec += dt
-
+	acquiring := auto_wpm && d.on_hist_count < 4
+	debounce := 0.006 if acquiring else clamp(d.dit_sec * 0.27, 0.006, 0.040)
+	if acquiring && d.key_down { debounce = clamp(0.08*d.state_dur_sec, 0.006, 0.026) }
+	d.state_dur_sec += dt
+	if d.pend_dur_sec < debounce {
 		if d.key_down {
-			split := 0.5 * (d.dit_sec + d.dah_sec)
-			d.active_element = .Dah if d.state_dur_sec >= split else .Dit
-		} else {
-			d.active_element = .None
-
-			// Character & word boundary timeouts (exact ITU 1:3:7 spacing with margin for noise jitter)
-			char_gap := d.dit_sec * 1.95
-			word_gap := d.dit_sec * 4.60
-
-			if !d.char_flushed && d.sym_len > 0 && d.state_dur_sec >= char_gap {
-				sym_str := string(d.sym_buf[:d.sym_len])
-				decoded := morse_lookup(sym_str)
-				morse_append_text(d, decoded)
-
-				if len(decoded) == 1 && decoded[0] != '?' {
-					if d.tok_len < len(d.tok_buf) {
-						d.tok_buf[d.tok_len] = decoded[0]
-						d.tok_len += 1
-					}
-				} else {
-					morse_process_token(d, freq_hz, snr_db)
-				}
-
-				d.sym_len = 0
-				d.char_flushed = true
+			if d.state_dur_sec >= 2*d.dit_sec { d.active_element = .Dah }
+		} else if !d.raw_down {
+			if d.pending > 0 && d.state_dur_sec >= max(0.30, 2*d.dit_sec) {
+				morse_emit_pending(d, freq_hz, snr_db)
 			}
-
-			if !d.word_flushed && d.state_dur_sec >= word_gap {
-				morse_process_token(d, freq_hz, snr_db)
-				morse_append_text(d, " ")
-				d.word_flushed = true
+			if d.pending == 0 && !d.word_flushed {
+				morse_check_gap(d, d.state_dur_sec, freq_hz, snr_db, false)
+			}
+			if d.on_hist_count > 0 && d.state_dur_sec > max(4.0, 12*d.dit_sec*d.spacing) {
+				morse_decoder_reset_timing(d)
 			}
 		}
 		return
 	}
 
-	// Committed state transition!
-	// Because debounce delayed the flip by debounce_sec, actual duration of previous state
-	// is state_dur_sec (Wait: both leading AND trailing edges were delayed by the same debounce_sec,
-	// so state_dur_sec is EXACTLY unbiased!)
-	prev_dur := d.state_dur_sec
-	d.key_down = new_down
-	d.state_dur_sec = 0.0
-
-	if !new_down {
-		// Transition: KEY DOWN -> KEY UP (completed a dit or a dah!)
-		d.active_element = .None
-		min_glitch := max(d.dit_sec * 0.35, 0.015)
-		if prev_dur >= min_glitch {
-			if auto_wpm {
-				morse_update_wpm_clusters(d, prev_dur)
-			}
-			split := 0.5 * (d.dit_sec + d.dah_sec)
-			elem: Paddle_Element = .Dah if prev_dur >= split else .Dit
-			if d.sym_len < len(d.sym_buf) - 1 {
-				d.sym_buf[d.sym_len] = '-' if elem == .Dah else '.'
-				d.sym_len += 1
-			}
-			morse_emit_paddle(d, elem, prev_dur)
-			d.char_flushed = false
-			d.word_flushed = false
+	duration := d.state_dur_sec - d.pend_dur_sec
+	d.state_dur_sec = d.pend_dur_sec
+	d.pend_dur_sec = 0
+	d.key_down = d.raw_down
+	d.active_element = .Dit if d.key_down else .None
+	if d.key_down {
+		if d.on_hist_count > 0 {
+			last := (d.on_hist_pos + DURATION_HIST_LEN - 1) % DURATION_HIST_LEN
+			d.off_hist[last] = duration
+			if d.pending == 0 { morse_check_gap(d, duration, freq_hz, snr_db, true) }
 		}
-	} else {
-		// Transition: KEY UP -> KEY DOWN (new pulse started)
-		d.active_element = .Dit
+		return
 	}
+
+	if duration < 0.010 || duration > 0.95 { return }
+	d.on_hist[d.on_hist_pos] = duration
+	d.off_hist[d.on_hist_pos] = 0
+	d.on_hist_pos = (d.on_hist_pos + 1) % DURATION_HIST_LEN
+	d.on_hist_count = min(d.on_hist_count+1, DURATION_HIST_LEN)
+	d.pending += 1
+	if auto_wpm {
+		morse_fit_clock(d)
+	} else {
+		u := duration/d.dit_sec
+		match := 1 - min(1.0, math.abs(u-1), math.abs(u-3)*0.6)
+		d.confidence += 0.25*(match-d.confidence)
+	}
+	if !auto_wpm || d.on_hist_count >= 4 { morse_emit_pending(d, freq_hz, snr_db) }
 }

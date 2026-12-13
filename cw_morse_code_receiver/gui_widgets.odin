@@ -187,9 +187,10 @@ render_spectrum_and_waterfall :: proc(
 	}
 
 	// Shaded Narrowband CW Filter Passband Cursor on Spectrum
+	pbt := cfg.pbt_shift_hz * (1 if cfg.sideband == .CW_U else -1)
 	tune_x := freq_to_x(cfg.tune_freq_hz, view_start, span_hz, spec_r)
-	pb_lo_x := freq_to_x(cfg.tune_freq_hz + cfg.pbt_shift_hz - cfg.filter_bw_hz * 0.5, view_start, span_hz, spec_r)
-	pb_hi_x := freq_to_x(cfg.tune_freq_hz + cfg.pbt_shift_hz + cfg.filter_bw_hz * 0.5, view_start, span_hz, spec_r)
+	pb_lo_x := freq_to_x(cfg.tune_freq_hz + pbt - cfg.filter_bw_hz * 0.5, view_start, span_hz, spec_r)
+	pb_hi_x := freq_to_x(cfg.tune_freq_hz + pbt + cfg.filter_bw_hz * 0.5, view_start, span_hz, spec_r)
 	pb_w := max(pb_hi_x - pb_lo_x, 4.0)
 	pb_x := (pb_lo_x + pb_hi_x) * 0.5 - pb_w * 0.5
 	if pb_x + pb_w >= spec_r.x && pb_x <= spec_r.x + spec_r.w {
@@ -277,7 +278,7 @@ render_spectrum_and_waterfall :: proc(
 		sy := db_to_y(max(st.int_db, st.inst_db), db_min, db_span, spec_r)
 		sy = clamp(sy, spec_r.y + 42, spec_r.y + spec_r.h - 28)
 
-		is_tuned := math.abs(st.freq_hz - cfg.tune_freq_hz) < 95.0
+		is_tuned := math.abs(st.freq_hz - cfg.tune_freq_hz) < 36.0
 		col := COL_GOLD_SIGNAL if is_tuned else (COL_AMBER_GREEN if st.is_sub_noise else COL_PHOSPHOR_HI)
 
 		// Diamond marker over detected CW signal
@@ -747,8 +748,8 @@ render_double_paddle_bay :: proc(
 	draw_thick_line(g, osc_r.x, p_base_y, osc_r.x + osc_r.w, p_base_y, 1.0, COL_CRT_GRID)
 	draw_thick_line(g, osc_r.x, p_top_y,  osc_r.x + osc_r.w, p_top_y,  1.0, COL_CRT_GRID_SUB)
 
-	draw_text(g, .XS, osc_r.x + 10, osc_r.y + 8, "AUDIO WAVEFORM (48kHz OUT)", COL_TEXT_MUTED)
-	draw_text(g, .XS, osc_r.x + 10, p_top_y - 20, "COHERENT P(KEY DOWN) POSTERIOR", COL_AMBER_GREEN)
+	draw_text(g, .XS, osc_r.x + 10, osc_r.y + 8, "MONITOR AUDIO (PRE-VOLUME)", COL_TEXT_MUTED)
+	draw_text(g, .XS, osc_r.x + 10, p_top_y - 20, "KEY DECISION (DELAYED)", COL_AMBER_GREEN)
 
 	aud_pts: [AUDIO_SCOPE_SAMPLES]sdl3.FPoint
 	prb_pts: [AUDIO_SCOPE_SAMPLES]sdl3.FPoint
@@ -1173,6 +1174,7 @@ render_expanded_world_map_overlay :: proc(
 	cfg: ^Receiver_Config,
 	overlay_r: sdl3.FRect,
 	anim_t: f64,
+	ui: ^UI_State,
 	contact_scroll: int,
 	contact_rects: []sdl3.FRect,
 	contact_row_indices: []int,
@@ -1266,13 +1268,7 @@ render_expanded_world_map_overlay :: proc(
 			string(snap.current_symbols[:snap.current_sym_len]) if snap.current_sym_len > 0 else "(listening...)"),
 		COL_AMBER_GREEN, true)
 
-	// Latest 3 lines of decoded CW text so operator sees incoming callsigns & grids live while on Big Map!
-	full_txt := string(snap.decoded_text[:snap.decoded_len])
-	tail_start := max(len(full_txt) - 240, 0)
-	tail := full_txt[tail_start:]
-	draw_text(g, .MD, bot_r.x + 22, sep_y + 56,
-		tail if len(tail) > 0 else "(decoded CW stream appears here in real time...)",
-		COL_PHOSPHOR_HI)
+	render_decoder_text(g, ui, snap, {bot_r.x+22, sep_y+54, bot_r.w-44, 11*DECODE_ROW_HEIGHT}, sep_y+8)
 
 	// ---- RIGHT COLUMN: COMPLETE CONTACTS LOG — ALL LOCATIONS & UTC TIMES (1112 x 1958) ----
 	log_x := map_r.x + map_r.w + 18
@@ -1441,6 +1437,6 @@ render_lockin_bank_crt :: proc(g: ^Gfx_Ctx, snap: ^DSP_Snapshot, r: sdl3.FRect) 
 		fmt.tprintf("ULTRA-9 %d-THREAD COHERENT LOCK-IN BANK (151 CHANNELS: -150..+150 Hz)", snap.cpu_worker_count),
 		COL_TEXT_STENCIL)
 	draw_text_right(g, .XS, r.x + r.w - 8, r.y + 6,
-		fmt.tprintf("LOCK %+.1f Hz  COH %.0f%%", snap.lockin_peak_hz, snap.lockin_coherence * 100.0),
+		fmt.tprintf("BANK %+.1f Hz  COH %.0f%%", snap.lockin_peak_hz, snap.lockin_coherence * 100.0),
 		COL_AMBER_GREEN if snap.carrier_locked else COL_TEXT_MUTED)
 }

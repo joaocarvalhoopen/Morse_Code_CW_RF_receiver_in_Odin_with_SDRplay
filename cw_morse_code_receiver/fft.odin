@@ -36,6 +36,7 @@ FFT_Plan :: struct {
 
 Window_Kind :: enum {
 	Hann,
+	Periodic_Hann,
 	Hamming,
 	Blackman_Harris,
 	Kaiser,
@@ -211,7 +212,8 @@ fill_window :: proc(out: []f64, kind: Window_Kind, kaiser_beta: f64 = 10.0) {
 	denom := f64(n - 1)
 
 	switch kind {
-	case .Hann:
+	case .Hann, .Periodic_Hann:
+		if kind == .Periodic_Hann { denom = f64(n) }
 		// w[n] = 0.5 * (1 - cos(2 * pi * n / (N - 1)))
 		for i in 0 ..< n {
 			out[i] = 0.5 * (1.0 - math.cos(2.0 * math.PI * f64(i) / denom))

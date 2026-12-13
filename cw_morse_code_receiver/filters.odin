@@ -5,7 +5,7 @@ import "core:math"
 // ============================================================================
 // PURE-ODIN f64 / complex128 DSP FILTER BANK
 // Implements all classic and modern CW filters from scratch:
-//   - Complex DC offset blocker & adaptive IQ imbalance corrector
+//   - Complex DC offset blocker (after device IQ correction)
 //   - Complex impulse noise blanker (QRN / static crash blanker)
 //   - Multi-stage polyphase Kaiser-sinc decimators & 4x interpolator
 //   - 7 Selectable narrowband CW filter topologies:
@@ -238,8 +238,13 @@ complex_decimator_push :: proc(d: ^Complex_Decimator, x: complex128) -> (out: co
 }
 
 // Fast block decimation for 6 MSPS -> 1.2 MSPS -> 240 kSPS high-throughput front end
-// Uses a compact 2-stage cascaded FIR (25-tap at 6M -> 1.2M, 41-tap at 1.2M -> 240k)
-// for >85 dB stopband attenuation while keeping 6 MSPS real-time CPU load tiny.
+// The widest band spans +/-110 kHz. At the second stage, 130 kHz
+// aliases to -110 kHz, so the transition must fit in just 20 kHz.
+front_end_decimators :: proc() -> (Complex_Decimator, Complex_Decimator) {
+	return complex_decimator_init(STAGE1_DECIM, 55, 0.092, 10.8),
+	       complex_decimator_init(STAGE2_DECIM, 425, 0.100, 10.5)
+}
+
 complex_decimator_process_block :: proc(d: ^Complex_Decimator, input: []complex128, output: []complex128) -> int {
 	out_n := 0
 	for s in input {
@@ -431,7 +436,7 @@ design_notch_biquad :: proc(f0_hz: f64, fs: f64, q: f64) -> Biquad_Coeffs {
 // Supports all 7 topologies + PBT shift + frequency response computation.
 // ---------------------------------------------------------------------------
 
-CW_FIR_TAPS      :: 257
+CW_FIR_TAPS      :: 2881 // six cycles at 25 Hz, or a full 5 WPM dot
 MAX_IIR_SECTIONS :: 6
 
 CW_Filter_Bank :: struct {
@@ -475,7 +480,6 @@ cw_filter_configure :: proc(fb: ^CW_Filter_Bank, ftype: Filter_Type, bw_hz: f64,
 
 	// Half-bandwidth cutoff for baseband complex low-pass filter
 	fc := fb.bw_hz * 0.5
-	fc_norm := clamp(fc / fb.fs, 0.0008, 0.44)
 
 	// Reset IIR state on topology change
 	for i in 0 ..< MAX_IIR_SECTIONS {
@@ -486,79 +490,42 @@ cw_filter_configure :: proc(fb: ^CW_Filter_Bank, ftype: Filter_Type, bw_hz: f64,
 	fb.iir_gain = 1.0
 
 	switch ftype {
-	case .Kaiser_FIR:
-		fb.fir_len = CW_FIR_TAPS
-		win: [CW_FIR_TAPS]f64
-		fill_window(win[:], .Kaiser, 9.2)
-		mid := 0.5 * f64(CW_FIR_TAPS - 1)
-		sum := 0.0
+	case .Kaiser_FIR, .Gaussian_FIR, .Matched_CW:
+		// Choose a length appropriate to the bandwidth. A fixed 257 taps
+		// at 12 kHz made the 25 Hz and 50 Hz presets almost identical.
 		proto: [CW_FIR_TAPS]f64
-		for i in 0 ..< CW_FIR_TAPS {
-			x := f64(i) - mid
-			sv := (2.0 * fc_norm) if math.abs(x) < 1e-12 else (math.sin(2.0 * math.PI * fc_norm * x) / (math.PI * x))
-			proto[i] = sv * win[i]
-			sum += proto[i]
+		n := 0
+		if ftype == .Kaiser_FIR {
+			n = clamp(int(math.ceil(6*fb.fs/fb.bw_hz)) | 1, 129, CW_FIR_TAPS)
+			fill_window(proto[:n], .Kaiser, 9.2)
+			// Shift the sinc cutoff from the half-amplitude point to put
+			// the half-power crossing at the labelled passband edge.
+			cutoff := fc/fb.fs + 0.531/f64(n-1)
+			for i in 0 ..< n {
+				x := f64(i-n/2)
+				proto[i] *= 2*cutoff if x == 0 else math.sin(2*math.PI*cutoff*x)/(math.PI*x)
+			}
+		} else if ftype == .Gaussian_FIR {
+			sigma := math.sqrt(math.LN2)*fb.fs / (2*math.PI*fc)
+			n = clamp(2*int(math.ceil(4.5*sigma))+1, 9, CW_FIR_TAPS)
+			for i in 0 ..< n {
+				x := f64(i-n/2)/sigma
+				proto[i] = math.exp(-0.5*x*x)
+			}
+		} else {
+			// Half a dot limits inter-symbol smear. A Hann window's
+			// full -3 dB width is about 1.44 bins. Respect the BW ceiling.
+			length := max(0.6*fb.fs/fb.matched_wpm, 1.44*fb.fs/fb.bw_hz)
+			n = clamp(int(math.ceil(length)) | 1, 25, CW_FIR_TAPS)
+			fill_window(proto[:n], .Hann)
 		}
-		// Apply PBT frequency shift directly to complex FIR impulse response:
-		//   h_bp[n] = h_lp[n] * exp(j * 2 * pi * f_shift * (n - mid) / fs)
-		for i in 0 ..< CW_FIR_TAPS {
-			x := f64(i) - mid
-			ang := 2.0 * math.PI * fb.pbt_shift_hz * x / fb.fs
-			g := proto[i] / (sum + 1e-30)
-			fb.fir_taps[i] = complex(g * math.cos(ang), g * math.sin(ang))
-		}
-
-	case .Gaussian_FIR:
-		// Zero-ringing Gaussian impulse response calibrated to -3 dB at +/- fc:
-		//   Frequency response: |H(f)| = exp(-2 * (pi * sigma_t * f)^2)
-		//   At f = fc: |H(fc)| = 1 / sqrt(2) => sigma_t = sqrt(ln(2)) / (2 * pi * fc)
-		//   In samples: sigma_n = sigma_t * fs
-		fb.fir_len = CW_FIR_TAPS
-		sigma_n := math.sqrt(math.LN2) * fb.fs / (2.0 * math.PI * max(fc, 8.0))
-		sigma_n = clamp(sigma_n, 1.0, f64(CW_FIR_TAPS) * 0.28)
-		mid := 0.5 * f64(CW_FIR_TAPS - 1)
+		fb.fir_len = n
 		sum := 0.0
-		proto: [CW_FIR_TAPS]f64
-		for i in 0 ..< CW_FIR_TAPS {
-			x := (f64(i) - mid) / sigma_n
-			proto[i] = math.exp(-0.5 * x * x)
-			sum += proto[i]
-		}
-		for i in 0 ..< CW_FIR_TAPS {
-			x := f64(i) - mid
-			ang := 2.0 * math.PI * fb.pbt_shift_hz * x / fb.fs
-			g := proto[i] / (sum + 1e-30)
-			fb.fir_taps[i] = complex(g * math.cos(ang), g * math.sin(ang))
-		}
-
-	case .Matched_CW:
-		// Optimal CW OOK Matched Filter: Raised-Cosine pulse shaped to dot duration T_dit = 1.2 / WPM
-		// Clamped into CW_FIR_TAPS window so latency stays responsive.
-		t_dit_samples := int(math.round((1.2 / fb.matched_wpm) * fb.fs))
-		// Respect user BW upper bound too
-		bw_len := int(math.round(fb.fs / max(fb.bw_hz, 20.0)))
-		len_m := clamp(min(t_dit_samples, max(bw_len, 24)), 25, CW_FIR_TAPS)
-		if (len_m & 1) == 0 {
-			len_m += 1
-		}
-		if len_m > CW_FIR_TAPS {
-			len_m = CW_FIR_TAPS
-		}
-		fb.fir_len = len_m
-		mid := 0.5 * f64(len_m - 1)
-		sum := 0.0
-		proto: [CW_FIR_TAPS]f64
-		for i in 0 ..< len_m {
-			// Raised-cosine envelope: smooth transitions, optimal energy integration
-			u := f64(i) / f64(len_m - 1)
-			proto[i] = 0.5 - 0.5 * math.cos(2.0 * math.PI * u)
-			sum += proto[i]
-		}
-		for i in 0 ..< len_m {
-			x := f64(i) - mid
-			ang := 2.0 * math.PI * fb.pbt_shift_hz * x / fb.fs
-			g := proto[i] / (sum + 1e-30)
-			fb.fir_taps[i] = complex(g * math.cos(ang), g * math.sin(ang))
+		for v in proto[:n] { sum += v }
+		for i in 0 ..< n {
+			ang := 2*math.PI*fb.pbt_shift_hz*f64(i-n/2)/fb.fs
+			g := proto[i]/sum
+			fb.fir_taps[i] = complex(g*math.cos(ang), g*math.sin(ang))
 		}
 
 	case .Butterworth_IIR:
@@ -633,20 +600,16 @@ cw_filter_configure :: proc(fb: ^CW_Filter_Bank, ftype: Filter_Type, bw_hz: f64,
 
 cw_filter_process :: proc(fb: ^CW_Filter_Bank, x: complex128) -> complex128 {
 	if fb.filter_type == .Kaiser_FIR || fb.filter_type == .Gaussian_FIR || fb.filter_type == .Matched_CW {
-		n := fb.fir_len
+		// Use a single history length even when the matched filter changes
+		// speed. Changing the tap count must not rearrange past samples.
 		fb.fir_delay[fb.fir_pos] = x
-		fb.fir_pos += 1
-		if fb.fir_pos >= n {
-			fb.fir_pos = 0
-		}
-		acc: complex128 = 0
 		idx := fb.fir_pos
-		for k in 0 ..< n {
+		fb.fir_pos = (idx+1)%CW_FIR_TAPS
+		acc: complex128
+		for k in 0 ..< fb.fir_len {
+			acc += fb.fir_taps[k]*fb.fir_delay[idx]
 			idx -= 1
-			if idx < 0 {
-				idx = n - 1
-			}
-			acc += fb.fir_taps[k] * fb.fir_delay[idx]
+			if idx < 0 { idx = CW_FIR_TAPS-1 }
 		}
 		return acc
 	}
@@ -673,7 +636,7 @@ cw_filter_compute_response_curve :: proc(
 	apf_enable: bool,
 	apf_c: Biquad_Coeffs,
 	man_notch: bool,
-	notch_c: Biquad_Coeffs,
+	notch_c: Complex_Notch,
 	cw_pitch_hz: f64,
 	out_db: []f64,
 ) {
@@ -689,12 +652,11 @@ cw_filter_compute_response_curve :: proc(
 		if fb.filter_type == .Kaiser_FIR || fb.filter_type == .Gaussian_FIR || fb.filter_type == .Matched_CW {
 			// Direct DTFT of FIR taps: H(f) = sum(k = 0..L-1) h[k] * exp(-j * 2*pi*f*k / fs)
 			w := 2.0 * math.PI * f_off / fb.fs
-			sum_h: complex128 = 0
-			for k in 0 ..< fb.fir_len {
-				ang := -w * f64(k)
-				sum_h += fb.fir_taps[k] * complex(math.cos(ang), math.sin(ang))
+			step := complex(math.cos(w), -math.sin(w))
+			h = 0
+			for k := fb.fir_len-1; k >= 0; k -= 1 {
+				h = h*step + fb.fir_taps[k]
 			}
-			h = sum_h
 		} else {
 			// Cascade IIR biquads evaluated at (f_off - pbt_shift)
 			f_eval := f_off - fb.pbt_shift_hz
@@ -711,9 +673,11 @@ cw_filter_compute_response_curve :: proc(
 			if apf_enable {
 				h *= biquad_response(apf_c, f_audio, fb.fs)
 			}
-			if man_notch {
-				h *= biquad_response(notch_c, f_audio, fb.fs)
-			}
+		}
+		if man_notch {
+			w := -2*math.PI*f_off/fb.fs
+			r := notch_c.step * complex(math.cos(w), math.sin(w))
+			h *= (1-r)/(1-complex(1-notch_c.alpha, 0)*r)
 		}
 
 		mag2 := real(h) * real(h) + imag(h) * imag(h)
@@ -857,12 +821,36 @@ cw_agc_process :: proc(agc: ^CW_AGC, x: f64, mode: AGC_Mode) -> f64 {
 
 	// Soft-knee gain computation with maximum gain ceiling (prevents noise floor explosion)
 	target_level :: 0.42
-	noise_knee   :: 0.0025
+	noise_knee   :: 0.0015
 	denom := math.sqrt(agc.env * agc.env + noise_knee * noise_knee)
-	desired_gain := clamp(target_level / denom, 0.05, 85.0)
-	agc.gain = 0.992 * agc.gain + 0.008 * desired_gain
+	desired_gain := clamp(target_level / denom, 0.05, 210.0)
+	// Pull gain down quickly after a strong signal returns, but bring
+	// it up gently to avoid amplifying the noise between characters.
+	slew := 0.065 if desired_gain < agc.gain else 0.004
+	agc.gain += slew*(desired_gain-agc.gain)
 
 	// Soft saturation limiter (tanh knee)
 	out := x * agc.gain
 	return 0.88 * math.tanh(out / 0.88)
+}
+
+// A single complex zero rejects the chosen beat without a mirror notch
+// on the other side of the dial. Keep the pole slightly inside the unit
+// circle. 'half_width' approximates the half-power offset in Hz.
+Complex_Notch :: struct {
+	step, estimate: complex128,
+	alpha: f64,
+}
+
+notch_set :: proc(n: ^Complex_Notch, hz, half_width: f64) {
+	w := 2*math.PI*hz/CW_PROC_RATE_HZ
+	n.step = complex(math.cos(w), math.sin(w))
+	n.alpha = 1-math.exp(-2*math.PI*half_width/CW_PROC_RATE_HZ)
+}
+
+notch_process :: proc(n: ^Complex_Notch, x: complex128) -> complex128 {
+	predicted := n.estimate*n.step
+	err := x-predicted
+	n.estimate = predicted+complex(n.alpha, 0)*err
+	return err
 }

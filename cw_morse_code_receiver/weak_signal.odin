@@ -2,46 +2,14 @@ package main
 
 import "core:math"
 import "core:os"
+import "core:slice"
 import "core:sync"
 import "core:thread"
 
-// ============================================================================
-// INTEL CORE ULTRA 9 285K MULTI-CORE SUB-NOISE-FLOOR DETECTION & ENHANCEMENT
-// All processing in pure Odin f64 and complex128.
-//
-// Components:
-//   1. Band_Radiometer:
-//      Full-band deep time-integration radiometer across 32768 FFT bins
-//      (df = 7.324 Hz/bin across 240 kHz). Integrates over 0.5s .. 60s
-//      windows, computing local trimmed noise floor mu[k], standard
-//      deviation sigma[k], and radiometer Z-score:
-//        Z[k] = (P_int[k] - mu[k]) / sigma[k]
-//      Sensitivity gain (plain text):
-//        Gain_dB = 10 * log10(BW_ref / df) + 5 * log10(M_eff)
-//      Detects CW signals 10 to 25 dB below the instant noise floor,
-//      classifies keyed modulation vs steady spurs, and powers SEEK L/R.
-//
-//   2. Ultra9_Lockin_Pool:
-//      Multi-threaded worker pool (up to 16 threads on 24-core Ultra 9)
-//      evaluating 151 fine coherent frequency hypotheses (-150..+150 Hz
-//      in 2 Hz steps) in parallel using split-window phase coherence:
-//        C1(f) = sum(n = 0 .. L/2-1) x[n] * exp(-j * 2*pi*f*n / fs)
-//        C2(f) = sum(n = L/2 .. L-1) x[n] * exp(-j * 2*pi*f*n / fs)
-//        R_coh(f) = Re(C1(f) * conj(C2(f)))
-//      For zero-mean complex Gaussian noise, E[R_coh(f)] = 0; for a true
-//      CW carrier, R_coh(f) accumulates coherently to lock frequency to
-//      < 0.5 Hz even deep below the noise floor.
-//
-//   3. Spectral_NR:
-//      Overlap-add 512-pt complex128 STFT Ephraim-Malah MMSE-LSA spectral
-//      noise suppressor (pulls tonal CW out of broadband QRN by 15-22 dB).
-//
-//   4. Coherent_ByEar_Enhancer:
-//      Locks onto tracked carrier, runs phase-coherent matched integration
-//      and Bayesian posterior key-state probability P(key_down), outputting
-//      either MMSE-enhanced natural CW audio or click-free raised-cosine
-//      regenerated sidetone so buried CW signals are audible by ear!
-// ============================================================================
+// The band radiometer estimates local noise and identifies candidates.
+// A short parallel lock-in bank supplies a frequency hint to carrier.odin.
+// Monitor processing shares filtered IQ with the detector, but spectral
+// denoising and audio gain never drive the key decisions.
 
 // ---------------------------------------------------------------------------
 // 1. Full-Band Deep Integration Radiometer
@@ -57,6 +25,9 @@ Band_Radiometer :: struct {
 	noise_sigma:    []f64,    // Local noise floor std dev per bin
 	z_score:        []f64,    // Radiometer detection Z-score per bin
 	is_steady_spur: []bool,   // Narrow steady unmodulated RFI comb/birdie mask (for optional RFI CLN)
+	extra_comb_count: int,   // Additional repeated offsets in the current analysis span
+	weight_sum:     f64,
+	weight_sq:      f64,
 	frames_count:   f64,      // Effective integrated frames M_eff
 	elapsed_sec:    f64,
 	frame_dt_sec:   f64,
@@ -91,6 +62,7 @@ radiometer_destroy :: proc(r: ^Band_Radiometer) {
 
 radiometer_reset :: proc(r: ^Band_Radiometer) {
 	for i in 0 ..< r.n_bins {
+		r.p_inst[i]         = 0.0
 		r.p_peak[i]         = 0.0
 		r.p_int[i]          = 0.0
 		r.p_int_sq[i]       = 0.0
@@ -99,8 +71,74 @@ radiometer_reset :: proc(r: ^Band_Radiometer) {
 		r.z_score[i]        = 0.0
 		r.is_steady_spur[i] = false
 	}
+	r.extra_comb_count = 0
+	r.weight_sum, r.weight_sq = 0, 0
 	r.frames_count = 0.0
 	r.elapsed_sec  = 0.0
+}
+
+// Median of 64 guard bins, spaced by three FFT bins. Ignore the central
+// +/- 12 bins so CW modulation sidebands stay out of the noise estimate.
+local_noise_power :: proc(power: []f64, bin: int) -> f64 {
+	training: [64]f64
+	for j in 0 ..< 32 {
+		delta := 13 + 3*j
+		training[2*j]   = power[clamp(bin-delta, 0, len(power)-1)]
+		training[2*j+1] = power[clamp(bin+delta, 0, len(power)-1)]
+	}
+	slice.sort(training[:])
+	return max(0.5*(training[31]+training[32]), 1e-20)
+}
+
+peak_bin_offset :: proc(p: []f64, k: int) -> f64 {
+	l := power_to_db(p[k-1])
+	c := power_to_db(p[k])
+	r := power_to_db(p[k+1])
+	curvature := l-2*c+r
+	if curvature >= -1e-9 { return 0 }
+	return clamp(0.5*(l-r)/curvature, -0.5, 0.5)
+}
+
+// Some clock interference has a family of sidebands with the same offset
+// in many successive kHz. Individual weak teeth can vary as much as keyed
+// signals. Vote on the measured fractional kHz over the entire spectrum
+// in use. Protect common round-kHz operating frequencies and sparse groups.
+mark_repeated_offsets :: proc(r: ^Band_Radiometer, center: f64, lo, hi: int) {
+	hist: [1000]int
+	cells: [BAND_FFT_SIZE/4]int
+	residue: [BAND_FFT_SIZE/4]int
+	total := 0
+	for k in lo+6 ..< hi-6 {
+		if r.z_score[k] < 6 || r.p_int[k] < 1.5*r.noise_mu[k] { continue }
+		if r.p_int[k] < 0.595*(r.p_int[k-6]+r.p_int[k+6]) { continue }
+		peak := true
+		for d in 1 ..= 4 {
+			if r.p_int[k-d] >= r.p_int[k] || r.p_int[k+d] > r.p_int[k] {
+				peak = false
+				break
+			}
+		}
+		if !peak { continue }
+		f := center + (f64(k-r.n_bins/2)+peak_bin_offset(r.p_int,k))*BAND_BIN_HZ
+		offset := int(math.round(f))%1000
+		if offset < 5 || offset > 995 { continue }
+		// Local maxima are at least five FFT bins apart, so a 5 Hz
+		// histogram window can contain only one vote per kHz.
+		cells[total], residue[total] = k, offset
+		total += 1
+		hist[offset] += 1
+	}
+	expected := f64(total)*5/1000
+	required := max(8, int(math.ceil(expected+6*math.sqrt(expected))))
+	for i in 0 ..< total {
+		off := residue[i]
+		votes := 0
+		for j in off-2 ..= off+2 { votes += hist[j] }
+		if votes < required { continue }
+		k := cells[i]
+		if !r.is_steady_spur[k] { r.extra_comb_count += 1 }
+		for j in k-1 ..= k+1 { r.is_steady_spur[j] = true }
+	}
 }
 
 // Update radiometer with one new shifted linear power spectrum frame
@@ -114,28 +152,25 @@ radiometer_update :: proc(
 	spur_reject: bool,
 	dbm_offset: f64,
 	stations_out: []Detected_Station,
+	reject_lo_dc := true,
+	check_repeated_offsets := true,
 ) -> (found_count: int, median_noise_dbfs: f64) {
 	n := r.n_bins
 	assert(len(power_frame) >= n)
 
-	// Exponential forgetting factor corresponding to integration window T_int:
-	//   alpha = 1 - exp(-dt / T_int)
-	// Effective number of averaged frames: M_eff = (2 - alpha) / alpha (capped by actual frames)
-	alpha := 1.0
-	if window_sec > 0.01 {
-		alpha = 1.0 - math.exp(-r.frame_dt_sec / window_sec)
-		alpha = clamp(alpha, 0.0005, 1.0)
-	}
-
-	first_frame := r.frames_count < 0.5
+	// Normalize the exponential weights during warm-up. Otherwise the first
+	// spectrum still has 85% of the weight ten seconds into a 60 s setting.
+	retain := 0.0
+	if window_sec > 0 { retain = math.exp(-r.frame_dt_sec/window_sec) }
+	first_frame := r.weight_sum == 0
+	r.weight_sum = 1 + retain*r.weight_sum
+	r.weight_sq = 1 + retain*retain*r.weight_sq
+	alpha := 1 / r.weight_sum
+	// Account for correlated power in 75% overlapped Blackman-Harris frames.
+	independent := r.weight_sum*r.weight_sum/r.weight_sq
+	r.frames_count = max(1.0, independent / (1 + 0.43*retain))
 	r.elapsed_sec += r.frame_dt_sec
-	if window_sec > 0.01 {
-		max_m := (2.0 - alpha) / alpha
-		r.frames_count = min(r.frames_count + 1.0, max_m)
-	} else {
-		r.frames_count = 1.0
-		r.elapsed_sec  = r.frame_dt_sec
-	}
+	if window_sec == 0 { r.elapsed_sec = r.frame_dt_sec }
 
 	// Update instantaneous, peak-hold, integrated mean and second moment
 	for k in 0 ..< n {
@@ -163,60 +198,28 @@ radiometer_update :: proc(
 		r.is_steady_spur[k] = false
 	}
 
-	// Estimate local noise floor mu[k] and sigma[k] using robust 2-pass trimmed window
-	// Exclude guard region (+/- 4 bins around k) and clip upper 20% outliers (other CW stations)
-	win_half :: 36
-	guard    :: 4
-	// Track median/mean band noise floor in dBFS for calibrated auto-ranging spectrum & waterfall!
-	band_noise_sum := 0.0
-	band_noise_cnt := 0
-	for k in bin_lo ..< bin_hi {
-		// Pass 1: coarse average
-		sum1 := 0.0
-		cnt1 := 0
-		for j := k - win_half; j <= k + win_half; j += 1 {
-			if j >= 0 && j < n && math.abs(j - k) > guard {
-				sum1 += r.p_int[j]
-				cnt1 += 1
-			}
+	// Estimate a shared floor per small group of bins. Subsample on
+	// either side of the test cells to avoid the main lobe of a strong
+	// neighbor pulling up the reference. Approximate the bias of the
+	// median of averaged exponential powers (ln(2) for a single frame).
+	group :: 12
+	floors: [BAND_FFT_SIZE/group+2]f64
+	count := 0
+	bias := 1 - (1-math.LN2)/r.frames_count
+	sigma_scale := 1 / math.sqrt(r.frames_count)
+	for k := bin_lo; k < bin_hi; k += group {
+		mu := local_noise_power(r.p_int, k+group/2) / bias
+		sigma := max(mu*sigma_scale, 1e-22)
+		floors[count] = mu
+		count += 1
+		for j in k ..< min(k+group, bin_hi) {
+			r.noise_mu[j] = mu
+			r.noise_sigma[j] = sigma
+			r.z_score[j] = (r.p_int[j]-mu)/sigma
 		}
-		coarse := sum1 / f64(max(cnt1, 1))
-		// Pass 2: trimmed mean & variance rejecting strong carriers > 1.65 * coarse
-		cap_val := coarse * 1.65
-		sum2 := 0.0
-		sum2_sq := 0.0
-		cnt2 := 0
-		for j := k - win_half; j <= k + win_half; j += 1 {
-			if j >= 0 && j < n && math.abs(j - k) > guard {
-				v := r.p_int[j]
-				if v <= cap_val {
-					sum2 += v
-					sum2_sq += v * v
-					cnt2 += 1
-				}
-			}
-		}
-		if cnt2 < 8 {
-			r.noise_mu[k] = coarse
-			r.noise_sigma[k] = max(coarse / math.sqrt(max(r.frames_count, 1.0)), 1e-22)
-		} else {
-			mu := sum2 / f64(cnt2)
-			variance := max(sum2_sq / f64(cnt2) - mu * mu, 0.0)
-			// Theoretical radiometer floor on sigma to prevent zero-division
-			theo_sig := mu / math.sqrt(max(r.frames_count, 1.0) * 1.4)
-			sig := max(math.sqrt(variance), theo_sig * 0.55)
-			r.noise_mu[k] = mu
-			r.noise_sigma[k] = max(sig, 1e-22)
-		}
-
-		band_noise_sum += r.noise_mu[k]
-		band_noise_cnt += 1
-
-		// Radiometer excess-power Z-score
-		r.z_score[k] = (r.p_int[k] - r.noise_mu[k]) / r.noise_sigma[k]
 	}
-
-	median_noise_dbfs = power_to_db(band_noise_sum / f64(max(band_noise_cnt, 1)))
+	slice.sort(floors[:count])
+	median_noise_dbfs = power_to_db(floors[count/2])
 
 	// Identify external RFI spurs & periodic RFI combs across the full visible span:
 	//   Rule 1 (Single steady birdie): constant tone in complex Gaussian noise has bin ratio
@@ -239,7 +242,7 @@ radiometer_update :: proc(
 			}
 			is_pk := true
 			for d in -4 ..= 4 {
-				if d != 0 && r.z_score[k + d] > z {
+				if d != 0 && r.p_int[k + d] > r.p_int[k] {
 					is_pk = false
 					break
 				}
@@ -268,14 +271,7 @@ radiometer_update :: proc(
 				}
 			}
 			if mod_idx < 0.78 && n_comb < MAX_COMB_CANDS {
-				y0 := power_to_db(r.p_int[k - 1])
-				y1 := power_to_db(r.p_int[k])
-				y2 := power_to_db(r.p_int[k + 1])
-				denom := y0 - 2.0 * y1 + y2
-				delta := 0.0
-				if math.abs(denom) > 1e-9 {
-					delta = clamp(0.5 * (y0 - y2) / denom, -0.5, 0.5)
-				}
+				delta := peak_bin_offset(r.p_int, k)
 				comb_bins[n_comb]  = k
 				comb_freqs[n_comb] = (f64(k - half) + delta) * BAND_BIN_HZ
 				n_comb += 1
@@ -318,13 +314,21 @@ radiometer_update :: proc(
 		}
 	}
 
-	// Peak detection across the CW band (cw_start_hz .. cw_end_hz)
+	r.extra_comb_count = 0
+	if check_repeated_offsets && r.frames_count > 20 {
+		mark_repeated_offsets(r, center_hz, bin_lo, bin_hi)
+	}
+
+	// Include the bins straddling both limits. The interpolated frequency,
+	// not the bin center, determines membership in the half-open window.
 	cw_bin_lo := clamp(half + int(math.floor((cw_start_hz - center_hz) / BAND_BIN_HZ)), bin_lo + 6, bin_hi - 7)
-	cw_bin_hi := clamp(half + int(math.ceil((cw_end_hz - center_hz) / BAND_BIN_HZ)), cw_bin_lo + 1, bin_hi - 6)
+	cw_bin_hi := clamp(half + int(math.ceil((cw_end_hz - center_hz) / BAND_BIN_HZ)) + 1, cw_bin_lo + 1, bin_hi - 6)
 
 	// Z-score threshold tightened cleanly so high urban noise floors don't spawn false triggers
-	z_thresh := 5.2 if window_sec >= 1.0 else 6.4
-	min_sep_bins :: 18 // ~132 Hz minimum separation between distinct CW stations
+	// Short averages have heavier tails than a Gaussian. Also require a
+	// minimum fractional excess to avoid tagging passband ripple.
+	z_thresh := max(6.0 + 14.0*sigma_scale, 0.24/sigma_scale)
+	min_sep_bins :: 10 // ~73 Hz minimum separation between distinct CW stations
 
 	found := 0
 	for k := cw_bin_lo; k < cw_bin_hi; k += 1 {
@@ -335,7 +339,7 @@ radiometer_update :: proc(
 		// Must be a local maximum over +/- 4 bins (~+/- 30 Hz)
 		is_peak := true
 		for d in -4 ..= 4 {
-			if d != 0 && r.z_score[k + d] > z {
+			if d != 0 && r.p_int[k + d] > r.p_int[k] {
 				is_peak = false
 				break
 			}
@@ -344,29 +348,28 @@ radiometer_update :: proc(
 			continue
 		}
 
-		// Narrowband CW Peak Prominence Check:
-		// Real CW signals are < 35 Hz wide (<= 5 bins), so peak must rise sharply above its +/-6 bin
-		// shoulders by >= 0.75 dB (1.19x power). Eliminates false detections from broad urban noise humps!
+		// A rejected steady tone can land right on one of the shoulder
+		// bins (~44 Hz away). In that case compare against the clean
+		// side and the local noise floor. Keep the two-sided test if
+		// neither side is clean, or if spur rejection is disabled.
 		shoulder := 0.5 * (r.p_int[k - 6] + r.p_int[k + 6])
+		if spur_reject && r.is_steady_spur[k-6] != r.is_steady_spur[k+6] {
+			other := k+6 if r.is_steady_spur[k-6] else k-6
+			shoulder = max(r.noise_mu[k], r.p_int[other])
+		}
 		if r.p_int[k] < shoulder * 1.19 {
 			continue
 		}
 
 		// Parabolic sub-bin interpolation in log-power for exact Hz center
-		y0 := power_to_db(r.p_int[k - 1])
-		y1 := power_to_db(r.p_int[k])
-		y2 := power_to_db(r.p_int[k + 1])
-		denom := y0 - 2.0 * y1 + y2
-		delta := 0.0
-		if math.abs(denom) > 1e-9 {
-			delta = clamp(0.5 * (y0 - y2) / denom, -0.5, 0.5)
-		}
+		delta := peak_bin_offset(r.p_int, k)
 		exact_bin := f64(k - half) + delta
 		off_hz := exact_bin * BAND_BIN_HZ
 		freq_hz := center_hz + off_hz
+		if freq_hz < cw_start_hz || freq_hz >= cw_end_hz { continue }
 
-		// Skip Zero-IF DC LO spur within +/- 45 Hz of hardware center_hz
-		if math.abs(off_hz) < 45.0 {
+		// Skip Zero-IF DC LO spur within +/- 12 Hz of hardware center_hz
+		if reject_lo_dc && math.abs(off_hz) < 12.0 {
 			continue
 		}
 
@@ -441,7 +444,7 @@ radiometer_update :: proc(
 		}
 	}
 
-	// Sort detected stations by ascending frequency (insertion sort, N <= 48)
+	// Sort detected stations by ascending frequency (insertion sort)
 	for i in 1 ..< found {
 		key := stations_out[i]
 		j := i - 1
@@ -577,7 +580,7 @@ lockin_pool_init :: proc(fs: f64 = CW_PROC_RATE_HZ) -> ^Ultra9_Lockin_Pool {
 
 	// Automatically scale worker count to Intel Core Ultra 9 285K (24 cores -> 16 workers)
 	cores := os.get_processor_core_count()
-	pool.worker_count = clamp(cores - 4, 4, MAX_DSP_WORKERS)
+	pool.worker_count = clamp(cores - 4, 1, MAX_DSP_WORKERS)
 
 	// Symmetric Hann window on EACH half separately so C1 and C2 have balanced centroids
 	half :: LOCKIN_WIN_LEN / 2
@@ -759,19 +762,16 @@ Spectral_NR :: struct {
 	out_accum:    [STFT_N]complex128,
 	out_ready:    [STFT_HOP]complex128,
 	work:         [STFT_N]complex128,
-	noise_psd:    [STFT_N]f64,
 	prev_gain:    [STFT_N]f64,
 	prev_gamma:   [STFT_N]f64,
 	hop_pos:      int,
-	initialized:  bool,
 }
 
 spectral_nr_init :: proc() -> Spectral_NR {
 	s := Spectral_NR {
-		fft = fft_plan_init(STFT_N, .Hann),
+		fft = fft_plan_init(STFT_N, .Periodic_Hann),
 	}
 	for k in 0 ..< STFT_N {
-		s.noise_psd[k]  = 1e-8
 		s.prev_gain[k]  = 1.0
 		s.prev_gamma[k] = 1.0
 	}
@@ -786,7 +786,6 @@ spectral_nr_reset :: proc(s: ^Spectral_NR) {
 	for i in 0 ..< STFT_N {
 		s.in_ring[i]    = 0
 		s.out_accum[i]  = 0
-		s.noise_psd[i]  = 1e-8
 		s.prev_gain[i]  = 1.0
 		s.prev_gamma[i] = 1.0
 	}
@@ -794,7 +793,6 @@ spectral_nr_reset :: proc(s: ^Spectral_NR) {
 		s.out_ready[i] = 0
 	}
 	s.hop_pos = 0
-	s.initialized = false
 }
 
 // Fast accurate Exponential Integral E1(v) approximation in f64 for Ephraim-Malah LSA
@@ -826,7 +824,7 @@ expint_e1 :: proc(v: f64) -> f64 {
 }
 
 // Process one complex128 sample through overlap-add Ephraim-Malah MMSE-LSA Spectral NR
-spectral_nr_process :: proc(s: ^Spectral_NR, x: complex128, enabled: bool, strength: f64) -> complex128 {
+spectral_nr_process :: proc(s: ^Spectral_NR, x: complex128, enabled: bool, strength, noise_density: f64) -> complex128 {
 	// Shift input buffer and push sample
 	out := s.out_ready[s.hop_pos]
 	s.in_ring[STFT_N - STFT_HOP + s.hop_pos] = x
@@ -841,38 +839,19 @@ spectral_nr_process :: proc(s: ^Spectral_NR, x: complex128, enabled: bool, stren
 			s.work[i] = complex(real(s.in_ring[i]) * w, imag(s.in_ring[i]) * w)
 		}
 
-		if enabled && strength > 0.01 {
+		if enabled && strength > 0.01 && noise_density > 0 {
 			fft_execute(&s.fft, s.work[:], false)
 
 			alpha_dd :: 0.96
 			g_min := math.pow(10.0, -(6.0 + 22.0 * clamp(strength, 0.0, 1.0)) / 20.0)
 
-			// Compute median bin power across this frame to avoid corrupting noise estimate with CW tone
-			avg_pow := 0.0
+			// Expected in-band noise at the unnormalized FFT output. Taking
+			// the mean across a mostly empty filtered spectrum severely
+			// underestimates noise inside the passband.
+			bin_noise := max(noise_density * CW_PROC_RATE_HZ * s.fft.win_pow, 1e-24)
 			for k in 0 ..< STFT_N {
 				c := s.work[k]
-				avg_pow += real(c) * real(c) + imag(c) * imag(c)
-			}
-			avg_pow /= f64(STFT_N)
-
-			for k in 0 ..< STFT_N {
-				c := s.work[k]
-				mag2 := real(c) * real(c) + imag(c) * imag(c)
-
-				if !s.initialized {
-					s.noise_psd[k] = max(avg_pow, 1e-14)
-				} else {
-					// Minimum-tracking / speech-absence gated noise floor update:
-					// Tracks downward quickly, upward slowly (ignores CW carrier bursts!)
-					if mag2 < s.noise_psd[k] * 1.45 {
-						s.noise_psd[k] = 0.92 * s.noise_psd[k] + 0.08 * mag2
-					} else {
-						s.noise_psd[k] = 0.996 * s.noise_psd[k] + 0.004 * min(mag2, s.noise_psd[k] * 2.5)
-					}
-					s.noise_psd[k] = max(s.noise_psd[k], 1e-18)
-				}
-
-				gamma := clamp(mag2 / s.noise_psd[k], 0.01, 200.0)
+				gamma := clamp(power_of(c)/bin_noise, 0.01, 200.0)
 				xi := alpha_dd * (s.prev_gain[k] * s.prev_gain[k] * s.prev_gamma[k]) +
 				      (1.0 - alpha_dd) * max(gamma - 1.0, 0.0)
 				xi = clamp(xi, 1e-4, 200.0)
@@ -881,13 +860,11 @@ spectral_nr_process :: proc(s: ^Spectral_NR, x: complex128, enabled: bool, stren
 				g_lsa := (xi / (1.0 + xi)) * math.exp(0.5 * expint_e1(min(v, 30.0)))
 				// Blend with strength parameter
 				g := clamp(g_lsa, g_min, 1.0)
-				g = (1.0 - strength) * 1.0 + strength * g
-
 				s.prev_gain[k] = g
 				s.prev_gamma[k] = gamma
+				g = 1 + strength*(g-1)
 				s.work[k] = complex(real(c) * g, imag(c) * g)
 			}
-			s.initialized = true
 
 			fft_execute(&s.fft, s.work[:], true)
 		}
@@ -917,61 +894,28 @@ spectral_nr_process :: proc(s: ^Spectral_NR, x: complex128, enabled: bool, stren
 }
 
 // ---------------------------------------------------------------------------
-// 4. Phase-Coherent Sub-Noise-Floor Key Detector & By-Ear Sidetone Enhancer
-//
-// Combines:
-//   (a) 16-Core Ultra 9 Lock-In Bank -> locks buried carrier to < 0.3 Hz
-//   (b) O(1) Linear-Phase Complex128 Sliding Boxcar Matched Filter
-//       (zero exponential tail smear, Cauchy-Schwarz optimal pulse SNR!)
-//   (c) Synchronous Carrier Phase-Locked Projection:
-//       I_sync = Re(z_box * exp(-j * phi_pll))
-//       Rejects 100% of quadrature noise (+3.0 dB free coherent gain!) and
-//       keeps KEY-UP noise strictly zero-mean Gaussian.
-//   (d) Online Robbins-Monro Quantile Tracker -> zero pulse-width distortion.
+// 4. Live audio and delayed coherent key decisions
 // ---------------------------------------------------------------------------
 
-MAX_BOXCAR_LEN :: 1800 // Up to 150 ms coherent matched pulse window at 12 kHz
+AUDIO_MATCH_RING :: 2048
 
 Coherent_CW_Enhancer :: struct {
 	fs:               f64,
-	track_nco:        Complex_NCO,    // Shifts tracked carrier offset to exact 0.000 Hz DC
-	bfo_nco:          Complex_NCO,    // Pure raised-cosine regenerated sidetone oscillator
-
-	// Sliding coherent ring buffer for multi-core lock-in bank
+	track_nco:        Complex_NCO,
+	bfo_nco:          Complex_NCO,
 	lockin_buf:       [LOCKIN_WIN_LEN]complex128,
 	lockin_pos:       int,
 	lockin_hop_cnt:   int,
-
-	// O(1) Linear-Phase Complex128 Sliding Boxcar Matched Filter
-	box_ring:         [MAX_BOXCAR_LEN]complex128,
-	box_pos:          int,
+	tracker:          Carrier_Tracker,
+	// Keep the STFT audio, matched audio, and tracking oscillator aligned.
+	audio_ring:       [AUDIO_MATCH_RING]complex128,
+	mixer_ring:       [AUDIO_MATCH_RING]complex128,
+	pos:              int,
 	box_sum:          complex128,
 	box_len:          int,
-
-	// Stage-2 OPEN-LOOP Ultra-Fine Coherent Zoom Buffer (raw linear_filtered_iq decimated 10x -> 1200 Hz, 2.0 s!)
-	// ZERO feedback loop -> ZERO oscillation! Locks carrier to +/-0.01 Hz so synchronous phase stays rock-steady!
-	fine_ring:        [2400]complex128,
-	fine_pos:         int,
-	fine_filled:      int,
-	fine_decim_acc:   complex128,
-	fine_decim_cnt:   int,
-	fine_hop_cnt:     int,
-	fine_freq_hz:     f64,
-	fine_locked:      bool,
-	sync_engaged:     bool,
-	ref_phasor:       complex128,
-	coh_z2:           complex128,     // Current matched-filter complex output
-	prev_coh_z:       complex128,
-	phase_align_ema:  f64,
-
-	// Adaptive noise floor & signal peak estimation for Bayesian LLR
-	noise_floor_ema:  f64,            // Tracks quadrature noise RMS sigma_Q (exact noise reference!)
-	sig_peak_ema:     f64,            // Tracks 90th percentile of synchronous I_sync peak
-	boot_samples:     int,
 	key_prob:         f64,
-	regen_env:        f64,            // Raised-cosine smoothed keying envelope (5 ms edge)
-
-	// Telemetry
+	regen_env:        f64,
+	blend:            f64,
 	raw_snr_db:       f64,
 	enhanced_snr_db:  f64,
 	snr_gain_db:      f64,
@@ -980,310 +924,101 @@ Coherent_CW_Enhancer :: struct {
 }
 
 coherent_enhancer_init :: proc(fs: f64 = CW_PROC_RATE_HZ) -> Coherent_CW_Enhancer {
-	e := Coherent_CW_Enhancer {
-		fs              = fs,
-		box_len         = 720, // 60 ms default (matches ~18-20 WPM)
-		noise_floor_ema = 1e-4,
-		sig_peak_ema    = 1e-3,
-	}
-	nco_set_freq(&e.bfo_nco, 650.0, fs)
+	e := Coherent_CW_Enhancer{fs = fs, box_len = 240}
+	e.tracker.fft = fft_plan_init(TRACK_N, .Hann)
+	e.tracker.decim = complex_decimator_init(TRACK_DECIM, 105, 0.05, 9.5)
 	return e
 }
 
 coherent_enhancer_reset :: proc(e: ^Coherent_CW_Enhancer) {
-	for i in 0 ..< LOCKIN_WIN_LEN {
-		e.lockin_buf[i] = 0
-	}
-	for i in 0 ..< MAX_BOXCAR_LEN {
-		e.box_ring[i] = 0
-	}
-	e.lockin_pos = 0
-	e.lockin_hop_cnt = 0
-	for i in 0 ..< 2400 {
-		e.fine_ring[i] = 0
-	}
-	e.fine_pos = 0
-	e.fine_filled = 0
-	e.fine_decim_acc = 0
-	e.fine_decim_cnt = 0
-	e.fine_hop_cnt = 0
-	e.fine_freq_hz = 0
-	e.fine_locked = false
-	e.sync_engaged = false
-	e.box_pos = 0
-	e.box_sum = 0
-	e.ref_phasor = 0
-	e.coh_z2 = 0
-	e.prev_coh_z = 0
-	e.phase_align_ema = 0
-	e.noise_floor_ema = 1e-4
-	e.sig_peak_ema = 1e-3
-	e.boot_samples = 0
-	e.key_prob = 0
-	e.regen_env = 0
-	e.carrier_off_hz = 0
-	e.carrier_locked = false
+	plan, decim := e.tracker.fft, e.tracker.decim
+	complex_decimator_reset(&decim)
+	e^ = Coherent_CW_Enhancer{fs = e.fs, box_len = 240, bfo_nco = e.bfo_nco}
+	e.tracker.fft, e.tracker.decim = plan, decim
 }
 
-// Process one baseband complex128 sample (at 12 kHz) and return:
-//   - enhanced_audio: f64 audio sample ready for AGC / speaker
-//   - key_prob:       [0..1] posterior probability of KEY DOWN (drives Morse decoder!)
 coherent_enhancer_step :: proc(
-	e: ^Coherent_CW_Enhancer,
-	pool: ^Ultra9_Lockin_Pool,
-	baseband_pre_filter: complex128, // Wide baseband for multi-core +/-150 Hz lock-in bank
-	linear_filtered_iq: complex128,  // Linear narrowband filtered IQ (optimal matched detection)
-	nr_filtered_iq: complex128,      // Spectral-NR processed IQ (cleanest natural radio audio)
-	cw_pitch_hz: f64,
-	mode: Enhance_Mode,
-	regen_blend: f64,
-	coherent_track: bool,
-	wpm_est: f64,
-	filter_bw_hz: f64,
+	e: ^Coherent_CW_Enhancer, pool: ^Ultra9_Lockin_Pool,
+	linear_filtered_iq, nr_filtered_iq: complex128,
+	cfg: ^Receiver_Config, noise_psd, wpm: f64, acquiring: bool,
 ) -> (enhanced_audio: f64, key_prob: f64) {
-	// 1. Feed circular buffer for the multi-core 151-channel lock-in bank (runs every 128 samples = 10.67 ms)
-	// Feed linear_filtered_iq (POST-FILTER!) so out-of-band spurs can NEVER hijack the CW carrier lock!
 	e.lockin_buf[e.lockin_pos] = linear_filtered_iq
-	e.lockin_pos = (e.lockin_pos + 1) % LOCKIN_WIN_LEN
+	e.lockin_pos = (e.lockin_pos+1) % LOCKIN_WIN_LEN
 	e.lockin_hop_cnt += 1
-
-	if e.lockin_hop_cnt >= 128 {
+	if e.lockin_hop_cnt >= 256 && pool != nil {
 		e.lockin_hop_cnt = 0
-		if pool != nil {
-			ordered: [LOCKIN_WIN_LEN]complex128
-			for i in 0 ..< LOCKIN_WIN_LEN {
-				ordered[i] = e.lockin_buf[(e.lockin_pos + i) % LOCKIN_WIN_LEN]
-			}
-			lockin_pool_evaluate(pool, ordered[:], max(filter_bw_hz * 0.55, 35.0))
-			e.carrier_off_hz = pool.peak_offset_hz
-			e.carrier_locked = pool.locked
+		ordered: [LOCKIN_WIN_LEN]complex128
+		for i in 0 ..< LOCKIN_WIN_LEN {
+			ordered[i] = e.lockin_buf[(e.lockin_pos+i) % LOCKIN_WIN_LEN]
 		}
+		lockin_pool_evaluate(pool, ordered[:], cfg.filter_bw_hz*0.5 + math.abs(cfg.pbt_shift_hz))
 	}
 
-	// 2. Stage-2 OPEN-LOOP Ultra-Fine 2.0-Second Coherent Frequency Estimator (+/-0.01 Hz precision!)
-	// Stores raw linear_filtered_iq (decimated 10x -> 1200 Hz) with ZERO feedback loop.
-	e.fine_decim_acc += linear_filtered_iq
-	e.fine_decim_cnt += 1
-	if e.fine_decim_cnt >= 10 {
-		e.fine_decim_cnt = 0
-		e.fine_ring[e.fine_pos] = complex(real(e.fine_decim_acc) * 0.1, imag(e.fine_decim_acc) * 0.1)
-		e.fine_decim_acc = 0
-		e.fine_pos = (e.fine_pos + 1) % 2400
-		if e.fine_filled < 2400 {
-			e.fine_filled += 1
-		}
-		e.fine_hop_cnt += 1
-		if e.fine_hop_cnt >= 480 && e.carrier_locked && e.fine_filled >= 1200 {
-			e.fine_hop_cnt = 0
-			FINE_N :: 2400
-			FINE_FS :: 1200.0
-			FINE_CH :: 81 // [coarse - 3.2 Hz .. coarse + 3.2 Hz] in 0.08 Hz steps!
-			f_base := e.carrier_off_hz - 3.2
-			scores: [FINE_CH]f64
-			best_c := FINE_CH / 2
-			best_p := -1.0
-			use_n := e.fine_filled
-			for ch in 0 ..< FINE_CH {
-				f_test := f_base + f64(ch) * 0.08
-				w_s := -2.0 * math.PI * f_test / FINE_FS
-				// Full-window 2.0 s coherent DFT (single coherent complex sum — CW keying modulates amplitude,
-				// NOT carrier phase, so ALL dits & dahs over 2.0 s add 100% coherently in phase!)
-				re_a, im_a := 0.0, 0.0
-				start := (e.fine_pos - use_n + FINE_N) % FINE_N
-				for n in 0 ..< use_n {
-					s := e.fine_ring[(start + n) % FINE_N]
-					ang := w_s * f64(n)
-					ca := math.cos(ang)
-					sa := math.sin(ang)
-					re_a += real(s) * ca - imag(s) * sa
-					im_a += real(s) * sa + imag(s) * ca
-				}
-				p := re_a * re_a + im_a * im_a
-				scores[ch] = p
-				if p > best_p {
-					best_p = p
-					best_c = ch
-				}
-			}
-			delta := 0.0
-			if best_c > 0 && best_c < FINE_CH - 1 {
-				y0 := scores[best_c - 1]
-				y1 := scores[best_c]
-				y2 := scores[best_c + 1]
-				den := y0 - 2.0 * y1 + y2
-				if math.abs(den) > 1e-24 {
-					delta = clamp(0.5 * (y0 - y2) / den, -0.5, 0.5)
-				}
-			}
-			f_est := f_base + (f64(best_c) + delta) * 0.08
-			if !e.fine_locked {
-				e.fine_freq_hz = f_est
-			} else {
-				e.fine_freq_hz = 0.85 * e.fine_freq_hz + 0.15 * f_est
-			}
-			e.fine_locked = true
-		}
+	t := &e.tracker
+	prob, width, synchronous := carrier_push(t, linear_filtered_iq, noise_psd, wpm,
+		cfg.filter_bw_hz, cfg.pbt_shift_hz, acquiring, cfg.decoder_auto_wpm, pool)
+	e.key_prob = prob
+	e.carrier_locked = t.locked
+	e.carrier_off_hz = t.hz
+	if width > 0 {
+		e.raw_snr_db = clamp(power_to_db(t.peak*t.peak/max(2500*noise_psd, 1e-24)), -40, 80)
+		enbw := f64(TRACK_RATE)/f64(width) * (0.5 if synchronous else 1.0)
+		e.snr_gain_db = power_to_db(2500/enbw)
+		e.enhanced_snr_db = e.raw_snr_db + e.snr_gain_db
+	} else if !t.locked {
+		e.raw_snr_db, e.enhanced_snr_db, e.snr_gain_db = -40, -40, 0
 	}
 
-	// Frequency-lock linear baseband signal to exact 0.000 Hz DC!
-	total_track_hz := 0.0
-	if coherent_track && e.carrier_locked && math.abs(e.carrier_off_hz) <= max(filter_bw_hz * 0.75, 110.0) {
-		total_track_hz = e.fine_freq_hz if e.fine_locked else e.carrier_off_hz
+	// AFC controls the monitor pitch. The decoder always measures the
+	// received carrier, including when the operator wants to hear drift.
+	freq := t.hz if cfg.coherent_track else 0.0
+	nco_set_freq(&e.track_nco, -freq, e.fs)
+	mixer := nco_next(&e.track_nco)
+	e.mixer_ring[e.pos] = mixer
+	e.audio_ring[e.pos] = linear_filtered_iq*mixer
+	center := e.pos + AUDIO_MATCH_RING - STFT_N
+	want := int(clamp(0.65*e.fs*1.2/wpm, 128, 960))
+	if !cfg.coherent_track && math.abs(t.hz) > 5 {
+		want = min(want, int(0.35*e.fs/math.abs(t.hz)))
 	}
-	nco_set_freq(&e.track_nco, -total_track_hz, e.fs)
-	centered := linear_filtered_iq * nco_next(&e.track_nco)
-	if e.fine_locked {
-		e.carrier_off_hz = e.fine_freq_hz
-	}
-
-	// 3. O(1) Linear-Phase Complex128 Sliding Boxcar Matched Filter
-	// T_box = 0.76 * T_dit -> high matched-filter SNR (+24 dB sync!) with 24% flat top & flat zero floor!
-	t_dit := 1.2 / clamp(wpm_est, 8.0, 50.0)
-	target_len := clamp(int(math.round(0.76 * t_dit * e.fs)), 160, 740)
-	if math.abs(target_len - e.box_len) > 48 {
-		e.box_len = target_len
-		s_acc: complex128 = 0
-		for k in 0 ..< e.box_len {
-			idx := (e.box_pos - 1 - k + MAX_BOXCAR_LEN) % MAX_BOXCAR_LEN
-			s_acc += e.box_ring[idx]
-		}
-		e.box_sum = s_acc
-	}
-
-	old_idx := (e.box_pos - e.box_len + MAX_BOXCAR_LEN) % MAX_BOXCAR_LEN
-	e.box_sum += centered - e.box_ring[old_idx]
-	e.box_ring[e.box_pos] = centered
-	e.box_pos = (e.box_pos + 1) % MAX_BOXCAR_LEN
-
-	inv_len := 1.0 / f64(e.box_len)
-	z_box := complex(real(e.box_sum) * inv_len, imag(e.box_sum) * inv_len)
-	e.coh_z2 = z_box
-
-	coh_mag := math.sqrt(real(z_box) * real(z_box) + imag(z_box) * imag(z_box))
-
-	// 4. Synchronous Phase-Projected Detection (+3.0 dB free quadrature noise rejection!)
-	// Because open-loop Stage-2 locks carrier to +/-0.01 Hz, ALL dits & dahs share a rock-steady phase!
-	ref_mag := math.sqrt(real(e.ref_phasor) * real(e.ref_phasor) + imag(e.ref_phasor) * imag(e.ref_phasor))
-	c_p, s_p := 1.0, 0.0
-	if ref_mag > 1e-18 {
-		c_p = real(e.ref_phasor) / ref_mag
-		s_p = imag(e.ref_phasor) / ref_mag
-	}
-	i_sync :=  real(z_box) * c_p + imag(z_box) * s_p
-	q_sync := -real(z_box) * s_p + imag(z_box) * c_p
-
-	// Fast-following complex carrier phasor accumulator (updated during genuine carrier peaks!)
-	// Because Stage-2 locks frequency to +/-0.01 Hz, phase stays rock-steady with ZERO chatter!
-	if e.fine_locked && (coh_mag > max(e.sig_peak_ema * 0.55, e.noise_floor_ema * 1.8) || ref_mag < 1e-14) {
-		a_ref :: 0.00055
-		e.ref_phasor = complex(1.0 - a_ref, 0.0) * e.ref_phasor + complex(a_ref, 0.0) * z_box
-	}
-
-	// Update phase alignment ONLY during genuine KEY-DOWN plateaus (never corrupted by KEY-UP noise!)
-	if e.fine_locked && coh_mag > max(e.sig_peak_ema * 0.60, e.noise_floor_ema * 2.1) {
-		e.phase_align_ema = 0.9985 * e.phase_align_ema + 0.0015 * clamp(i_sync / (coh_mag + 1e-18), -1.0, 1.0)
-	}
-	e.prev_coh_z = z_box
-
-	// Hysteretic synchronous mode lock (zero relay chatter!)
-	if coherent_track && e.carrier_locked && e.fine_locked && ref_mag > 1e-12 {
-		if !e.sync_engaged && e.phase_align_ema > 0.50 {
-			e.sync_engaged = true
-		} else if e.sync_engaged && e.phase_align_ema < 0.15 {
-			e.sync_engaged = false
+	if math.abs(want-e.box_len) > 12 {
+		e.box_len = want
+		e.box_sum = 0
+		for j in 0 ..< e.box_len {
+			e.box_sum += e.audio_ring[(center+e.box_len/2-j)%AUDIO_MATCH_RING]
 		}
 	} else {
-		e.sync_engaged = false
+		end := center+e.box_len/2
+		e.box_sum += e.audio_ring[end%AUDIO_MATCH_RING] - e.audio_ring[(end-e.box_len)%AUDIO_MATCH_RING]
 	}
-	use_sync := e.sync_engaged
-	det_val := max(i_sync, 0.0) if use_sync else coh_mag
-
-	// Online Noise & Peak Estimation (QRN static-crash immune & QSB-fading agile!):
-	if use_sync {
-		q_sig := math.abs(q_sync) * 1.253314137
-		e.noise_floor_ema = 0.9992 * e.noise_floor_ema + 0.0008 * q_sig
-	} else {
-		if e.boot_samples < 2400 {
-			e.boot_samples += 1
-			if e.boot_samples == 1 {
-				e.noise_floor_ema = max(coh_mag, 1e-12)
-				e.sig_peak_ema    = max(coh_mag * 1.35, 1.35e-12)
-			} else {
-				step_i := max(e.sig_peak_ema * 0.0020, 1e-12)
-				if coh_mag > e.noise_floor_ema { e.noise_floor_ema += step_i * 0.25 } else { e.noise_floor_ema -= step_i * 0.75 }
-				if coh_mag > e.sig_peak_ema    { e.sig_peak_ema    += step_i * 0.90 } else { e.sig_peak_ema    -= step_i * 0.10 }
-			}
-		} else {
-			step_q := max(e.sig_peak_ema * 0.000075, 1e-12)
-			if coh_mag > e.noise_floor_ema { e.noise_floor_ema += step_q * 0.25 } else { e.noise_floor_ema -= step_q * 0.75 }
-		}
-	}
-	// Static-crash immune peak tracker: clamp outlier bursts so high-noise QRN spikes can never blind decoding!
-	det_clamped := min(det_val, e.sig_peak_ema * 3.0) if e.boot_samples >= 2400 else det_val
-	step_p := max(e.sig_peak_ema * 0.000070, 1e-12)
-	if det_clamped > e.sig_peak_ema {
-		e.sig_peak_ema += step_p * 0.90 * 2.8
-	} else {
-		e.sig_peak_ema -= step_p * 0.10 * 2.8
-	}
-	e.noise_floor_ema = max(e.noise_floor_ema, 1e-12)
-	e.sig_peak_ema    = max(e.sig_peak_ema, e.noise_floor_ema * 1.15)
-
-	// 5. Optimal Unbiased Bayes Midpoint Detector (exact 1:3 dit/dah widths with zero pulse stretching!)
-	thresh: f64
-	span_scale: f64
-	if use_sync {
-		thresh = max(0.52 * e.sig_peak_ema, 1.90 * e.noise_floor_ema)
-		span_scale = max(e.sig_peak_ema * 0.48, e.noise_floor_ema)
-	} else {
-		k_up := e.noise_floor_ema * 1.35
-		thresh = max(k_up + 0.53 * (e.sig_peak_ema - k_up), 2.05 * e.noise_floor_ema)
-		span_scale = max(e.sig_peak_ema - k_up, e.noise_floor_ema * 0.55)
-	}
-	llr := 9.0 * (det_val - thresh) / span_scale
-	p_inst := 1.0 / (1.0 + math.exp(-clamp(llr, -20.0, 20.0)))
-	tau_prob := clamp(t_dit * 0.11, 0.003, 0.009)
-	a_prob := 1.0 - math.exp(-1.0 / (e.fs * tau_prob))
-	e.key_prob += a_prob * (p_inst - e.key_prob)
-
-	// Update SNR telemetry (2500 Hz reference vs enhanced synchronous coherent output)
-	noise_rms := e.noise_floor_ema if use_sync else (e.noise_floor_ema / 0.536)
-	enbw_eff  := (e.fs / f64(e.box_len)) * (0.5 if use_sync else 1.0)
-	enh_snr_lin := max((e.sig_peak_ema * e.sig_peak_ema) / max(noise_rms * noise_rms, 1e-20), 1e-4)
-	raw_db_2500 := power_to_db(enh_snr_lin * (enbw_eff / 2500.0))
-	enh_db      := power_to_db(enh_snr_lin)
-	e.raw_snr_db      = 0.995 * e.raw_snr_db + 0.005 * clamp(raw_db_2500, -30.0, 60.0)
-	e.enhanced_snr_db = 0.995 * e.enhanced_snr_db + 0.005 * clamp(enh_db, -10.0, 65.0)
-	e.snr_gain_db     = max(e.enhanced_snr_db - e.raw_snr_db, 0.0)
-
-	// 7. Mix up to CW audio sidetone pitch (cw_pitch_hz)
-	nco_set_freq(&e.bfo_nco, cw_pitch_hz, e.fs)
+	z := e.box_sum/complex(f64(e.box_len), 0)
+	delayed_mix := e.mixer_ring[center%AUDIO_MATCH_RING]
+	e.pos = (e.pos+1) % AUDIO_MATCH_RING
+	nco_set_freq(&e.bfo_nco, cfg.cw_pitch_hz, e.fs)
 	bfo := nco_next(&e.bfo_nco)
+	raw := real(nr_filtered_iq*bfo)
 
-	// Spectral-NR filtered natural radio audio (heterodyned to cw_pitch_hz)
-	raw_audio := real(nr_filtered_iq * bfo)
-
-	// Smooth 5 ms raised-cosine-like edge shaping for regenerated sidetone (zero key-clicks!)
-	a_edge := 1.0 - math.exp(-1.0 / (e.fs * 0.0045))
-	e.regen_env += a_edge * (e.key_prob - e.regen_env)
-
-	switch mode {
-	case .Off:
-		return raw_audio, e.key_prob
-
-	case .Coherent_MMSE:
-		// Blend frequency-locked coherent carrier + spectral-NR audio with gentle noise gating
-		coh_audio := real(z_box * bfo) * 1.65
-		gate := 0.14 + 0.86 * e.regen_env
-		return (0.60 * coh_audio + 0.40 * raw_audio) * gate, e.key_prob
-
-	case .ByEar_Regen:
-		// Regenerated crystal-clear WWII musical sidetone driven by coherent posterior probability!
-		pure_tone := real(bfo) * e.regen_env * max(e.sig_peak_ema * 2.4, 0.22)
-		coh_audio := real(z_box * bfo) * 1.65 * (0.12 + 0.88 * e.regen_env)
-		b := clamp(regen_blend, 0.0, 1.0)
-		return b * pure_tone + (1.0 - b) * coh_audio, e.key_prob
+	// A smooth live envelope drives the regenerated tone. No regeneration
+	// on an empty channel. Keep the natural monitor audible while acquiring.
+	env := 0.0
+	if t.locked {
+		rms := math.sqrt(noise_psd*e.fs/f64(e.box_len))
+		threshold := max(t.peak*0.5, 1.95*rms)
+		env = clamp(0.5 + (math.sqrt(power_of(z))-threshold)/max(0.30*t.peak, rms), 0, 1)
 	}
-
-	return raw_audio, e.key_prob
+	e.regen_env += (env-e.regen_env) / (e.fs*0.0045)
+	e.blend += ((1.0 if t.locked else 0.0)-e.blend) / (e.fs*0.010)
+	switch cfg.enhance_mode {
+	case .Off:
+		return raw, prob
+	case .Coherent_MMSE:
+		coh := real((0.65*z + 0.35*nr_filtered_iq*delayed_mix)*bfo)
+		gate := 0.25 + 0.75*e.regen_env
+		return raw*(1-e.blend) + e.blend*coh*gate, prob
+	case .ByEar_Regen:
+		b := clamp(cfg.regen_blend, 0, 1)
+		tone := real(bfo)*e.regen_env*max(2*t.peak, 0.20)
+		return b*tone + (1-b)*real(z*bfo)*(0.12 + 0.88*e.regen_env), prob
+	}
+	return raw, prob
 }

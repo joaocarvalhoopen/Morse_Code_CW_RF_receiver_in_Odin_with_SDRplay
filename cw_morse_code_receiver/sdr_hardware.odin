@@ -1,9 +1,7 @@
 package main
 
-import "base:runtime"
 import "core:fmt"
 import "core:math"
-import "core:math/rand"
 import "core:sync"
 import "core:time"
 
@@ -32,6 +30,8 @@ SDR_Hardware :: struct {
 	// Lock-free SPSC ring buffer written by SDRplay USB callback, read by DSP thread
 	ring_i:        []i16,
 	ring_q:        []i16,
+	gap_before:    []bool, // Only published together with the corresponding I/Q pair
+	gap_pending:   bool,   // Callback-owned until the next sample fits
 	write_idx:     u64,  // Atomic
 	read_idx:      u64,  // Atomic
 	callbacks:     u64,  // Atomic
@@ -90,6 +90,10 @@ sdr_stream_cb :: proc "c" (
 		return
 	}
 
+	if reset != 0 || (params != nil && (params.rfChanged != 0 || params.fsChanged != 0)) {
+		hw.gap_pending = true
+	}
+
 	// Verify continuous sample sequence from USB driver (detect any dropped USB packets)
 	if params != nil {
 		if reset != 0 || !hw.have_first_sn {
@@ -98,6 +102,7 @@ sdr_stream_cb :: proc "c" (
 		} else {
 			if params.firstSampleNum != hw.last_first_sn {
 				sync.atomic_add_explicit(&hw.usb_gaps, 1, .Relaxed)
+				hw.gap_pending = true
 			}
 			hw.last_first_sn = params.firstSampleNum + numSamples
 		}
@@ -115,10 +120,12 @@ sdr_stream_cb :: proc "c" (
 
 	for i in u64(0) ..< n {
 		idx := (w + i) & SDR_RING_MASK
+		hw.gap_before[idx] = i == 0 && hw.gap_pending
 		hw.ring_i[idx] = xi[i]
 		hw.ring_q[idx] = xq[i]
 	}
 
+	hw.gap_pending = n != u64(numSamples)
 	sync.atomic_store_explicit(&hw.write_idx, w + n, .Release)
 	sync.atomic_add_explicit(&hw.callbacks, 1, .Relaxed)
 	sync.atomic_add_explicit(&hw.total_samples, u64(numSamples), .Relaxed)
@@ -164,6 +171,7 @@ sdr_hardware_create :: proc() -> ^SDR_Hardware {
 	hw := new(SDR_Hardware)
 	hw.ring_i = make([]i16, SDR_RING_CAPACITY)
 	hw.ring_q = make([]i16, SDR_RING_CAPACITY)
+	hw.gap_before = make([]bool, SDR_RING_CAPACITY)
 	return hw
 }
 
@@ -174,6 +182,7 @@ sdr_hardware_destroy :: proc(hw: ^SDR_Hardware) {
 	sdr_hardware_stop(hw)
 	delete(hw.ring_i)
 	delete(hw.ring_q)
+	delete(hw.gap_before)
 	free(hw)
 }
 
@@ -215,7 +224,7 @@ sdr_get_live_gain_db :: proc(hw: ^SDR_Hardware, cfg: ^Receiver_Config) -> f64 {
 }
 
 // Attempt to open, select, configure (6 MSPS 14-bit IQ), and start SDRplay streaming
-sdr_hardware_start :: proc(hw: ^SDR_Hardware, cfg: ^Receiver_Config) -> bool {
+sdr_hardware_start :: proc(hw: ^SDR_Hardware, cfg: ^Receiver_Config, require_port_a := false) -> bool {
 	if hw.streaming {
 		return true
 	}
@@ -227,6 +236,8 @@ sdr_hardware_start :: proc(hw: ^SDR_Hardware, cfg: ^Receiver_Config) -> bool {
 	sync.atomic_store_explicit(&hw.total_samples, 0, .Relaxed)
 	sync.atomic_store_explicit(&hw.dropped, 0, .Relaxed)
 	sync.atomic_store_explicit(&hw.usb_gaps, 0, .Relaxed)
+	hw.gap_pending = false
+	sync.atomic_store_explicit(&hw.curr_gain_mdb, 0, .Relaxed)
 	hw.last_first_sn = 0
 	hw.have_first_sn = false
 	sync.atomic_store_explicit(&hw.overload_flag, 0, .Relaxed)
@@ -234,7 +245,8 @@ sdr_hardware_start :: proc(hw: ^SDR_Hardware, cfg: ^Receiver_Config) -> bool {
 
 	err := sdr.sdrplay_api_Open()
 	if err != .Success {
-		fmt.eprintfln("[SDRplay] sdrplay_api_Open failed: %s (falling back to HF CW Simulator)", sdr.error_string(err))
+		fmt.eprintfln("[SDRplay] sdrplay_api_Open failed: %s", sdr.error_string(err))
+		g_active_sdr = nil
 		return false
 	}
 	hw.api_opened = true
@@ -248,7 +260,7 @@ sdr_hardware_start :: proc(hw: ^SDR_Hardware, cfg: ^Receiver_Config) -> bool {
 	num_devs: u32
 	err = sdr.sdrplay_api_GetDevices(&devices[0], &num_devs, sdr.SDRPLAY_MAX_DEVICES)
 	if err != .Success || num_devs == 0 {
-		fmt.eprintln("[SDRplay] No SDRplay RSP device found (falling back to HF CW Simulator)")
+		fmt.eprintln("[SDRplay] No SDRplay RSP device found")
 		sdr_hardware_stop(hw)
 		return false
 	}
@@ -262,6 +274,11 @@ sdr_hardware_start :: proc(hw: ^SDR_Hardware, cfg: ^Receiver_Config) -> bool {
 			break
 		}
 	}
+	if !found && require_port_a {
+		fmt.eprintln("[SDRplay] No available RSPdx or RSPdx-R2 with selectable port A")
+		sdr_hardware_stop(hw)
+		return false
+	}
 	if !found {
 		for i in 0 ..< int(num_devs) {
 			if devices[i].valid != 0 {
@@ -272,7 +289,7 @@ sdr_hardware_start :: proc(hw: ^SDR_Hardware, cfg: ^Receiver_Config) -> bool {
 		}
 	}
 	if !found {
-		fmt.eprintln("[SDRplay] No valid available SDRplay device (falling back to HF CW Simulator)")
+		fmt.eprintln("[SDRplay] No valid available SDRplay device")
 		sdr_hardware_stop(hw)
 		return false
 	}
@@ -375,14 +392,14 @@ sdr_hardware_start :: proc(hw: ^SDR_Hardware, cfg: ^Receiver_Config) -> bool {
 	hw.cur_gr_db     = cfg.sdr_rf_gr_db
 	hw.cur_lna_state = cfg.sdr_lna_state
 	hw.cur_agc       = cfg.sdr_agc_enable
-	hw.cur_hdr       = cfg.sdr_hdr_enable
+	hw.cur_hdr       = cfg.sdr_hdr_enable && cfg.center_freq_hz < 2_000_000
 	hw.cur_rf_notch  = cfg.sdr_rf_notch
 	hw.cur_dab_notch = cfg.sdr_dab_notch
 	hw.cur_bias_t    = cfg.sdr_bias_t
 	hw.cur_if_bw_idx = cfg.sdr_if_bw_idx
 
-	fmt.printfln("[SDRplay] LIVE STREAMING: %s (S/N %s) at 6.000 MSPS 14-bit Zero-IF, LO=%.6f MHz, LNA=%d, GR=%ddB",
-		dname, ser, cfg.center_freq_hz * 1e-6, cfg.sdr_lna_state, cfg.sdr_rf_gr_db)
+	fmt.printfln("[SDRplay] LIVE STREAMING: %s at 6.000 MSPS 14-bit Zero-IF, LO=%.6f MHz, LNA=%d, GR=%ddB",
+		dname, cfg.center_freq_hz * 1e-6, cfg.sdr_lna_state, cfg.sdr_rf_gr_db)
 	return true
 }
 
@@ -412,15 +429,15 @@ sdr_hardware_stop :: proc(hw: ^SDR_Hardware) {
 	}
 }
 
-// Apply runtime SDRplay parameter changes cleanly while streaming
-sdr_hardware_apply_updates :: proc(hw: ^SDR_Hardware, cfg: ^Receiver_Config) {
+// Report stream restarts so no downstream state spans a device reset.
+sdr_hardware_apply_updates :: proc(hw: ^SDR_Hardware, cfg: ^Receiver_Config) -> bool {
 	if hw == nil || !hw.streaming || hw.params == nil {
-		return
+		return false
 	}
 	dp := hw.params.devParams
 	ch := hw.params.rxChannelA
 	if dp == nil || ch == nil {
-		return
+		return false
 	}
 
 	reason := u32(0)
@@ -482,33 +499,63 @@ sdr_hardware_apply_updates :: proc(hw: ^SDR_Hardware, cfg: ^Receiver_Config) {
 		}
 	}
 
+	if hw.hw_ver == sdr.SDRPLAY_RSP1A_ID || hw.hw_ver == sdr.SDRPLAY_RSP1B_ID {
+		if cfg.sdr_rf_notch != hw.cur_rf_notch {
+			dp.rsp1aParams.rfNotchEnable = 1 if cfg.sdr_rf_notch else 0
+			reason |= u32(sdr.ReasonForUpdateT.Rsp1a_RfNotchControl)
+			hw.cur_rf_notch = cfg.sdr_rf_notch
+		}
+		if cfg.sdr_dab_notch != hw.cur_dab_notch {
+			dp.rsp1aParams.rfDabNotchEnable = 1 if cfg.sdr_dab_notch else 0
+			reason |= u32(sdr.ReasonForUpdateT.Rsp1a_RfDabNotchControl)
+			hw.cur_dab_notch = cfg.sdr_dab_notch
+		}
+	}
+
 	if reason != 0 || ext1 != 0 {
-		sdr.sdrplay_api_Update(
+		err := sdr.sdrplay_api_Update(
 			hw.dev.dev,
 			hw.dev.tuner,
 			sdr.ReasonForUpdateT(reason),
 			sdr.ReasonForUpdateExtension1T(ext1),
 		)
+		if err != .Success {
+			fmt.eprintfln("[SDRplay] Update failed (%s), restarting the stream", sdr.error_string(err))
+			sdr_hardware_stop(hw)
+			sdr_hardware_start(hw, cfg)
+			return true
+		} else if (reason & u32(sdr.ReasonForUpdateT.Tuner_Frf)) != 0 {
+			// Old queued samples belong to the previous LO.
+			w := sync.atomic_load_explicit(&hw.write_idx, .Acquire)
+			sync.atomic_store_explicit(&hw.read_idx, w, .Release)
+		}
 	}
+	return false
 }
 
 // Pop up to max_samples complex128 samples from the 6 MSPS lock-free ring buffer
-sdr_hardware_read_complex128 :: proc(hw: ^SDR_Hardware, dst: []complex128) -> int {
+sdr_hardware_read_complex128 :: proc(hw: ^SDR_Hardware, dst: []complex128) -> (int, bool) {
 	w := sync.atomic_load_explicit(&hw.write_idx, .Acquire)
 	r := sync.atomic_load_explicit(&hw.read_idx, .Relaxed)
 	avail := int(w - r)
-	if avail <= 0 {
-		return 0
+	if avail <= 0 || len(dst) == 0 {
+		return 0, false
 	}
 	n := min(avail, len(dst))
 	// Scale 14-bit/16-bit signed ADC samples directly into normalized f64 [-1.0, +1.0]
 	inv_scale :: 1.0 / 32768.0
 	for i in 0 ..< n {
 		idx := (r + u64(i)) & SDR_RING_MASK
+		// Stop before a discontinuity. The next read starts a new epoch.
+		if i > 0 && hw.gap_before[idx] {
+			n = i
+			break
+		}
 		dst[i] = complex(f64(hw.ring_i[idx]) * inv_scale, f64(hw.ring_q[idx]) * inv_scale)
 	}
+	gap := hw.gap_before[r & SDR_RING_MASK]
 	sync.atomic_store_explicit(&hw.read_idx, r + u64(n), .Release)
-	return n
+	return n, gap
 }
 
 // ---------------------------------------------------------------------------
@@ -653,6 +700,7 @@ cw_simulator_init :: proc() -> HF_CW_Simulator {
 		sim_compile_message_bits(&sim.stations[i])
 		// Stagger starting bit position so stations don't key identically
 		sim.stations[i].bit_pos = (i * 19) % sim.stations[i].bit_len
+		sim.stations[i].key_state = sim.stations[i].bit_stream[sim.stations[i].bit_pos] != 0
 		sim.stations[i].qsb_phase = f64(i) * 0.73
 	}
 	return sim
@@ -679,7 +727,7 @@ cw_simulator_generate :: proc(sim: ^HF_CW_Simulator, band: CW_Band, center_hz: f
 		off_hz := f_st - center_hz
 		nco_set_freq(&sim.stations[s].nco, off_hz, fs)
 		snr_lin := math.pow(10.0, sim.stations[s].snr_2500_db / 10.0)
-		amps[s] = math.sqrt(snr_lin * noise_p_2500)
+		amps[s] = math.sqrt(snr_lin * noise_p_2500) if math.abs(off_hz) < fs/2 else 0
 	}
 
 	// Fill with complex white Gaussian thermal noise (+ occasional QRN static spikes)

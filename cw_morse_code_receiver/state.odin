@@ -248,6 +248,7 @@ Receiver_Config :: struct {
 	step_index:        int,     // Index into TUNING_STEP_PRESETS
 	snap_to_peak:      bool,    // Smart snap within +/-150 Hz when clicking spectrum
 	span_mode:         Span_Mode,
+	cw_survey:         bool, // Use the narrower Region 1 test windows.
 
 	// Filter Bank
 	filter_type:       Filter_Type,
@@ -326,6 +327,7 @@ DSP_Snapshot :: struct {
 	raw_snr_db:        f64,
 	enhanced_snr_db:   f64,
 	snr_gain_db:       f64,
+	tune_freq_hz:      f64, // Dial that this lock measurement belongs to
 	zero_beat_err_hz:  f64,     // Offset from exact CW carrier (-150..+150 Hz)
 	carrier_locked:    bool,
 	key_down:          bool,

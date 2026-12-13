@@ -1,5 +1,7 @@
 package main
 
+import "core:math"
+
 // ============================================================================
 // WORLD & PORTUGUESE (ANACOM / IARU REGION 1) AMATEUR RADIO CW BANDS
 // Covers LF, MF, HF, VHF, and UHF amateur bands across ITU Regions 1, 2, 3,
@@ -410,35 +412,88 @@ AMATEUR_CW_BANDS := [NUM_AMATEUR_BANDS]CW_Band {
 	},
 }
 
-// Compute the visible spectrum frequency range [start_hz, end_hz] for the active band & span
-get_band_view_range :: proc(cfg: ^Receiver_Config) -> (start_hz: f64, end_hz: f64) {
-	idx := clamp(cfg.band_index, 0, NUM_AMATEUR_BANDS - 1)
-	b := AMATEUR_CW_BANDS[idx]
+// Keep the selected carrier clear of the zero-IF DC notch. Small VFO
+// steps stay digital. Only move the LO near DC or the capture boundary.
+set_tune_freq :: proc(cfg: ^Receiver_Config, new_hz: f64) {
+	f := clamp(new_hz, 10_000.0, 1_990_000_000.0)
+	cfg.tune_freq_hz = f
+	offset := math.abs(f-cfg.center_freq_hz)
+	limit := 94_000.0 if cfg.sdr_if_bw_idx == 0 else 111_000.0
+	if offset < 100 || offset > limit {
+		cfg.center_freq_hz = f + 750
+	}
+}
 
-	switch cfg.span_mode {
-	case .Full_CW_Band:
-		// Show entire CW sub-band with 10% guard margin on each side (minimum 4 kHz span)
-		width := b.cw_end_hz - b.cw_start_hz
-		margin := max(width * 0.08, 1000.0)
-		start_hz = b.cw_start_hz - margin
-		end_hz = b.cw_end_hz + margin
-		// Keep within our 240 kHz digital capture window around center_freq_hz
-		max_half := BAND_IQ_RATE_HZ * 0.47
-		if end_hz - start_hz > max_half * 2.0 {
-			start_hz = cfg.center_freq_hz - max_half
-			end_hz = cfg.center_freq_hz + max_half
+select_amateur_band :: proc(cfg: ^Receiver_Config, band_idx: int) {
+	idx := clamp(band_idx, 0, NUM_AMATEUR_BANDS - 1)
+	b := AMATEUR_CW_BANDS[idx]
+	cfg.band_index     = idx
+	cfg.center_freq_hz = b.center_hz
+	set_tune_freq(cfg, b.default_tune_hz)
+	cfg.sdr_hdr_enable = b.recommend_hdr
+	cfg.span_mode      = .Full_CW_Band
+}
+
+// Used by direct MHz entry and the contact log. Prefer a CW sub-band
+// over a wider overlapping allocation (notably the 10 m beacon segment).
+tune_to_station :: proc(cfg: ^Receiver_Config, freq: f64) {
+	for band, i in AMATEUR_CW_BANDS {
+		if freq >= band.cw_start_hz && freq <= band.cw_end_hz {
+			if cfg.band_index != i { select_amateur_band(cfg, i) }
+			set_tune_freq(cfg, freq)
+			return
 		}
-		return start_hz, end_hz
-	case .Span_40kHz:
-		return cfg.tune_freq_hz - 20_000.0, cfg.tune_freq_hz + 20_000.0
-	case .Span_20kHz:
-		return cfg.tune_freq_hz - 10_000.0, cfg.tune_freq_hz + 10_000.0
-	case .Span_5kHz:
-		return cfg.tune_freq_hz - 2_500.0, cfg.tune_freq_hz + 2_500.0
-	case .Span_2kHz:
-		return cfg.tune_freq_hz - 1_000.0, cfg.tune_freq_hz + 1_000.0
+	}
+	set_tune_freq(cfg, freq)
+	cfg.span_mode = .Span_40kHz
+}
+
+// Receive tests follow the Region 1 telegraphy windows. Exclude the
+// separate 10 m beacon preset and 4 m's mixed voice segment. Some LF,
+// 60 m and UHF windows are shared with other narrow signals.
+CW_SURVEY_BANDS :: [?]string{
+	"80m", "40m", "10m", "6m", "160m", "30m", "20m", "17m",
+	"15m", "12m", "60m PT", "630m", "2200m", "2m", "70cm", "23cm",
+}
+
+cw_survey_range :: proc(b: CW_Band) -> (lo, hi: f64) {
+	switch b.name {
+	case "630m":   return 472_000, 475_000
+	case "60m PT": return 5_351_500, 5_354_000
+	case "6m":     return 50_030_000, 50_100_000
+	case "2m":     return 144_025_000, 144_100_000
 	}
 	return b.cw_start_hz, b.cw_end_hz
+}
+
+// Full-band detection limits, clipped to usable capture. Keep free tuning
+// useful outside the listed CW segments, too.
+station_search_range :: proc(cfg: ^Receiver_Config) -> (lo, hi: f64) {
+	b := AMATEUR_CW_BANDS[cfg.band_index]
+	lo, hi = b.cw_start_hz, b.cw_end_hz
+	if cfg.cw_survey {
+		lo, hi = cw_survey_range(b)
+	} else if cfg.tune_freq_hz < lo-1000 || cfg.tune_freq_hz > hi+1000 {
+		lo, hi = cfg.tune_freq_hz-20_000, cfg.tune_freq_hz+20_000
+	}
+	return max(lo, cfg.center_freq_hz-112_000), min(hi, cfg.center_freq_hz+112_000)
+}
+
+get_band_view_range :: proc(cfg: ^Receiver_Config) -> (start_hz, end_hz: f64) {
+	width := 0.0
+	switch cfg.span_mode {
+	case .Full_CW_Band:
+		lo, hi := station_search_range(cfg)
+		margin := max(0.08*(hi-lo), 1000.0)
+		return max(lo-margin, cfg.center_freq_hz-112_800), min(hi+margin, cfg.center_freq_hz+112_800)
+	case .Span_40kHz: width = 40_000
+	case .Span_20kHz: width = 20_000
+	case .Span_5kHz:  width = 5_000
+	case .Span_2kHz:  width = 2_000
+	}
+	limit := 112_800-width/2
+	mid := clamp(cfg.tune_freq_hz, cfg.center_freq_hz-limit, cfg.center_freq_hz+limit)
+	return mid-width/2, mid+width/2
 }
 
 find_band_by_name :: proc(name: string) -> int {
