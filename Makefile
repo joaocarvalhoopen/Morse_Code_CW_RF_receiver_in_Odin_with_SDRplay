@@ -1,3 +1,5 @@
+.PHONY: all debug run run_sim run_windowed test selftest test-cw clean
+
 BIN = cw_morse_code_receiver.exe
 
 all:
@@ -14,6 +16,11 @@ run_sim: all
 
 run_windowed: all
 	./$(BIN) -windowed -sim
+
+test: selftest
+
+test-cw:
+	odin test cw_morse_code_receiver -o:speed -microarch:native -define:ODIN_TEST_THREADS=1
 
 selftest: all
 	./$(BIN) -selftest
